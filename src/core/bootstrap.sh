@@ -300,13 +300,6 @@ powerkit_bootstrap_minimal() {
     load_powerkit_theme
 }
 
-# Bootstrap and run full lifecycle
-# Usage: powerkit_run
-powerkit_run() {
-    powerkit_bootstrap
-    run_plugin_lifecycle
-}
-
 # =============================================================================
 # Initialization
 # =============================================================================

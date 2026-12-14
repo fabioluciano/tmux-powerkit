@@ -65,14 +65,12 @@ reset_all_cycle_caches() {
 
     # Reset separator cache (if loaded)
     declare -F separator_reset_cache &>/dev/null && separator_reset_cache
-
-    # Reset lifecycle plugin output (if loaded)
-    declare -F lifecycle_reset_cycle &>/dev/null && lifecycle_reset_cycle
 }
 
 # Ensure cache directory exists
 _ensure_cache_dir() {
-    [[ -d "$_CACHE_DIR" ]] || mkdir -p "$_CACHE_DIR"
+    # Private: cached plugin data can include balances, IPs and issue counts.
+    [[ -d "$_CACHE_DIR" ]] || (umask 077 && mkdir -p "$_CACHE_DIR")
 }
 
 # Get cache file path for a key
@@ -173,10 +171,13 @@ cache_set() {
     # Inline path calculation to avoid subshell
     local safe_key="${key//[^a-zA-Z0-9_-]/_}"
     local cache_file="${_CACHE_DIR}/${safe_key}"
+    [[ -d "$cache_file" ]] && return 1
 
     local tmp_file="${cache_file}.tmp.$$"
-    printf '%s' "$value" >"$tmp_file" && mv "$tmp_file" "$cache_file"
-
+    if ! printf '%s' "$value" >"$tmp_file" || ! mv "$tmp_file" "$cache_file" 2>/dev/null; then
+        rm -f "$tmp_file" 2>/dev/null || true
+        return 1
+    fi
     _cache_invalidate_memory "$key"
 }
 
@@ -289,51 +290,9 @@ cache_clear_prefix() {
 # Usage: cache_clear_all
 cache_clear_all() {
     _ensure_cache_dir
-    rm -f "$_CACHE_DIR"/* 2>/dev/null || true
+    rm -f "${_CACHE_DIR:?}"/* 2>/dev/null || true
     _MEMORY_CACHE=()
     _FILE_MTIME_CACHE=()
-}
-
-# =============================================================================
-# Plugin Cache API (core-managed)
-# =============================================================================
-
-# Get plugin cache key
-# Usage: _plugin_cache_key "plugin_name"
-_plugin_cache_key() {
-    local plugin="$1"
-    printf 'plugin_%s' "$plugin"
-}
-
-# Store plugin output in cache
-# Usage: _cache_plugin_output "plugin_name" "output"
-_cache_plugin_output() {
-    local plugin="$1"
-    local output="$2"
-    cache_set "$(_plugin_cache_key "$plugin")" "$output"
-}
-
-# Get cached plugin output
-# Usage: _get_cached_plugin_output "plugin_name" "ttl"
-_get_cached_plugin_output() {
-    local plugin="$1"
-    local ttl="$2"
-    cache_get "$(_plugin_cache_key "$plugin")" "$ttl"
-}
-
-# Check if plugin cache is valid
-# Usage: _plugin_cache_valid "plugin_name" "ttl"
-_plugin_cache_valid() {
-    local plugin="$1"
-    local ttl="$2"
-    cache_valid "$(_plugin_cache_key "$plugin")" "$ttl"
-}
-
-# Clear plugin cache
-# Usage: _clear_plugin_cache "plugin_name"
-_clear_plugin_cache() {
-    local plugin="$1"
-    cache_clear "$(_plugin_cache_key "$plugin")"
 }
 
 # =============================================================================

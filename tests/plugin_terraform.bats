@@ -61,11 +61,11 @@ TMUX_EOF
     assert_output --partial "render=default"
 }
 
-@test "terraform prod workspace triggers error health" {
+@test "terraform effective workspace overrides the on-disk selection" {
     cat >"$mock_dir/terraform" <<'TOOL_EOF'
 #!/usr/bin/env bash
 case "$*" in
-    *"workspace show"*) echo "production" ;;
+    *"workspace show"*) printf '%s\n' "$TF_WORKSPACE" ;;
     *) exit 1 ;;
 esac
 TOOL_EOF
@@ -74,6 +74,7 @@ TOOL_EOF
     local fake_dir="$BATS_TEST_TMPDIR/tfdir"
     mkdir -p "$fake_dir/.terraform"
     touch "$fake_dir/main.tf"
+    printf '%s\n' development >"$fake_dir/.terraform/environment"
 
     cat >"$mock_dir/tmux" <<TMUX_EOF
 #!/usr/bin/env bash
@@ -81,7 +82,7 @@ echo "${fake_dir}"
 TMUX_EOF
     chmod +x "$mock_dir/tmux"
 
-    run bash -c '
+    run env TF_WORKSPACE=production bash -c '
         POWERKIT_ROOT="$1"; export POWERKIT_ROOT
         source "$1/src/core/bootstrap.sh"
         source "$1/src/plugins/terraform.sh"

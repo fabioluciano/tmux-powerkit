@@ -190,6 +190,56 @@ EOF
     assert_success
     assert_output --partial "id=jira"
 }
+@test "jira: follows opaque cursors and rejects incomplete searches in both paths" {
+    mock_dir=$(create_mock_path)
+    export PATH="$mock_dir:$PATH"
+    cat >"$mock_dir/curl" <<'EOF'
+#!/usr/bin/env bash
+if [[ " $* " == *' --config - '* ]]; then cat >/dev/null; fi
+if [[ " $* " == *' nextPageToken=a+/=&b '* ]]; then
+    case "$JIRA_TEST_END" in
+        success) printf '{"isLast":true,"issues":[{"key":"APP-2","fields":{"status":{"name":"Open","statusCategory":{"name":"To Do"}}}}]}' ;;
+        missing) printf '{"isLast":false,"issues":[]}' ;;
+        malformed) printf '{"isLast":true}' ;;
+        repeated) printf '{"isLast":false,"nextPageToken":"a+/=&b","issues":[]}' ;;
+    esac
+elif [[ " $* " != *nextPageToken* ]]; then
+    printf '{"isLast":false,"nextPageToken":"a+/=&b","issues":[{"key":"APP-1","fields":{"status":{"name":"Working","statusCategory":{"name":"In Progress"}}}}]}'
+else
+    exit 1
+fi
+EOF
+    chmod +x "$mock_dir/curl"
+
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/jira.sh"
+        get_option() {
+            case "$1" in
+                domain) printf "example.atlassian.net" ;;
+                email) printf "user@example.com" ;;
+                token) printf "test-token" ;;
+            esac
+        }
+        _set_plugin_context jira
+        export JIRA_TEST_END=success
+        plugin_collect && printf "counts=%s,%s\n" "$(plugin_data_get in_progress)" "$(plugin_data_get todo)"
+
+        source "$1/src/helpers/jira_issue_selector.sh" --metadata >/dev/null
+        _url=https://example.atlassian.net
+        _email=user@example.com
+        _token=test-token
+        fetch_issues | jq -rs "map(.key) | join(\",\")"
+
+        for JIRA_TEST_END in missing malformed repeated; do
+            if plugin_collect; then exit 1; fi
+            if fetch_issues; then exit 1; fi
+        done
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_line --index 0 'counts=1,1'
+    assert_line --index 1 'APP-1,APP-2'
+}
 
 # =============================================================================
 # cloud
@@ -289,6 +339,35 @@ EOF
     assert_success
     assert_output --partial "state=inactive"
     assert_output --partial "health=ok"
+}
+@test "cloudstatus: rejects missing provider status and warns on partial data" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/cloudstatus.sh"
+        _set_plugin_context cloudstatus
+        get_option() {
+            case "$1" in
+                providers) printf "%s" "$wanted_providers" ;;
+                issues_only) printf true ;;
+                separator) printf " " ;;
+            esac
+        }
+        safe_curl() {
+            case "$1" in
+                *githubstatus.com*) printf "{\"status\":{\"indicator\":\"none\"}}" ;;
+                *) printf "{}" ;;
+            esac
+        }
+        wanted_providers=aws,gcp,azure,cloudflare,slack,heroku
+        if plugin_collect; then exit 1; fi
+        printf "all=%s/%s\n" "$(plugin_get_health)" "$(plugin_get_context)"
+        wanted_providers=github,cloudflare
+        plugin_collect || exit 1
+        printf "partial=%s/%s/%s\n" "$(plugin_get_state)" "$(plugin_get_health)" "$(plugin_render)"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_line --index 0 'all=error/unknown'
+    assert_line --index 1 --regexp '^partial=(active|degraded)/warning/.*\?$'
 }
 
 @test "cloudstatus: metadata exists" {
@@ -497,6 +576,41 @@ EOF
     assert_success
     assert_output --partial "state=inactive"
     assert_output --partial "count=0"
+}
+@test "packages: timeout runs the manager and sums empty and nonempty results" {
+    mock_dir=$(create_mock_path)
+    export PATH="$mock_dir:$PATH"
+    cat >"$mock_dir/timeout" <<'EOF'
+#!/usr/bin/env bash
+shift
+exec env "$@"
+EOF
+    cat >"$mock_dir/apt" <<'EOF'
+#!/usr/bin/env bash
+printf 'Listing... Done\n'
+EOF
+    cat >"$mock_dir/yay" <<'EOF'
+#!/usr/bin/env bash
+printf 'app-one 1 -> 2\napp-two 1 -> 2\n'
+EOF
+    chmod +x "$mock_dir/timeout" "$mock_dir/apt" "$mock_dir/yay"
+
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/packages.sh"
+        _set_plugin_context packages
+        get_option() {
+            case "$1" in
+                backends) printf "apt,yay" ;;
+                packages_cache_ttl) printf 3600 ;;
+                update_display) printf total ;;
+            esac
+        }
+        plugin_collect || exit 1
+        printf "%s\n" "$(plugin_data_get update_count)"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output '2'
 }
 
 @test "packages: metadata exists" {

@@ -34,7 +34,7 @@ _LOG_DEBUG="${POWERKIT_DEBUG:-false}"
 
 # Ensure log directory exists
 _ensure_log_dir() {
-    [[ -d "$_LOG_DIR" ]] || mkdir -p "$_LOG_DIR"
+    [[ -d "$_LOG_DIR" ]] || (umask 077 && mkdir -p "$_LOG_DIR")
 }
 
 # Rotate log file if too large

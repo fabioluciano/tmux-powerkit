@@ -204,3 +204,8 @@ setup() {
     assert_success
     assert_output "00:00"
 }
+@test "url_encode percent-encodes reserved characters and every UTF-8 byte" {
+    run bash -c 'source "$1"; url_encode "$(printf "S\xc3\xa3o Paulo, BR&x=1#y~a_b-c.d")"' _ "$POWERKIT_ROOT/src/utils/strings.sh"
+    assert_success
+    assert_output 'S%C3%A3o%20Paulo%2C%20BR%26x%3D1%23y~a_b-c.d'
+}

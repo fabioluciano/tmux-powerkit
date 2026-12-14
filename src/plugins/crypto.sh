@@ -155,10 +155,10 @@ _fetch_coingecko() {
         coin=$(trim "$coin")
         local coin_id=$(_get_coin_id "$coin")
         [[ -n "$ids" ]] && ids+=","
-        ids+="$coin_id"
+        ids+=$(url_encode "$coin_id")
     done
 
-    local url="https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=${curr}"
+    local url="https://api.coingecko.com/api/v3/simple/price?ids=${ids}&vs_currencies=$(url_encode "$curr")"
     [[ "$show_change" == "true" ]] && url+="&include_24hr_change=true"
 
     safe_curl "$url" 10

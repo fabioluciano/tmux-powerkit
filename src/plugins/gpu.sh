@@ -234,7 +234,10 @@ _intel_usage_from_fdinfo() {
 
     now_ns=$(date +%s%N)
     usage=$(_calc_intel_usage "$state_file" "$now_ns" "$clients")
-    { printf 'T %s\n' "$now_ns"; printf '%s\n' "$clients"; } >"$state_file"
+    {
+        printf 'T %s\n' "$now_ns"
+        printf '%s\n' "$clients"
+    } >"$state_file"
     printf '%s' "$usage"
 }
 
@@ -292,9 +295,9 @@ plugin_collect() {
     local gpu_type=""
 
     if is_macos; then
-        local powerkit_gpu="${POWERKIT_ROOT}/bin/powerkit-gpu"
+        local powerkit_gpu
 
-        if [[ -x "$powerkit_gpu" ]]; then
+        if powerkit_gpu=$(binary_get_path "powerkit-gpu"); then
             # Get usage
             usage=$("$powerkit_gpu" -u 2>/dev/null)
 

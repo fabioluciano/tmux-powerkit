@@ -148,14 +148,19 @@ _parse_statuspage() {
     local data="$1"
 
     if has_cmd jq; then
-        printf '%s' "$data" | jq -r '.status.indicator // "operational"' 2>/dev/null
+        local indicator
+        indicator=$(printf '%s' "$data" | jq -r '.status.indicator // empty' 2>/dev/null) || {
+            printf 'unknown'
+            return
+        }
+        printf '%s' "${indicator:-unknown}"
         return
     fi
 
     # Fallback: grep
     local indicator
     indicator=$(printf '%s' "$data" | grep -o '"indicator":"[^"]*"' | head -1 | cut -d'"' -f4)
-    printf '%s' "${indicator:-operational}"
+    printf '%s' "${indicator:-unknown}"
 }
 
 _parse_gcp() {
@@ -163,11 +168,20 @@ _parse_gcp() {
 
     if has_cmd jq; then
         local active
-        active=$(printf '%s' "$data" | jq '[.[] | select(.end == null)] | length' 2>/dev/null)
-        [[ "${active:-0}" -gt 0 ]] && printf 'major' || printf 'operational'
+        active=$(printf '%s' "$data" | jq -e 'if type == "array" then [.[] | select(.end == null)] | length else error("not array") end' 2>/dev/null) || {
+            printf 'unknown'
+            return
+        }
+        [[ "$active" -gt 0 ]] && printf 'major' || printf 'operational'
         return
     fi
 
+    local trimmed
+    trimmed=$(trim "$data")
+    [[ "$trimmed" == "["* ]] || {
+        printf 'unknown'
+        return
+    }
     [[ "$data" == *'"end":null'* ]] && printf 'major' || printf 'operational'
 }
 
@@ -180,7 +194,7 @@ _parse_aws() {
     elif [[ "$data" == *"Performance issues"* ]]; then
         printf 'minor'
     else
-        printf 'operational'
+        printf 'unknown'
     fi
 }
 
@@ -189,17 +203,28 @@ _parse_azure() {
 
     if has_cmd jq; then
         local status
-        status=$(printf '%s' "$data" | jq -r '.status.health // "good"' 2>/dev/null)
+        status=$(printf '%s' "$data" | jq -r '.status.health // empty' 2>/dev/null) || {
+            printf 'unknown'
+            return
+        }
         case "$status" in
         good | healthy) printf 'operational' ;;
         advisory | degraded) printf 'minor' ;;
         critical | unhealthy) printf 'major' ;;
-        *) printf 'operational' ;;
+        *) printf 'unknown' ;;
         esac
         return
     fi
 
-    [[ "$data" == *'"health":"good"'* ]] && printf 'operational' || printf 'minor'
+    if [[ "$data" == *'"health":"good"'* || "$data" == *'"health":"healthy"'* ]]; then
+        printf 'operational'
+    elif [[ "$data" == *'"health":"advisory"'* || "$data" == *'"health":"degraded"'* ]]; then
+        printf 'minor'
+    elif [[ "$data" == *'"health":"critical"'* || "$data" == *'"health":"unhealthy"'* ]]; then
+        printf 'major'
+    else
+        printf 'unknown'
+    fi
 }
 
 _parse_slack() {
@@ -207,17 +232,28 @@ _parse_slack() {
 
     if has_cmd jq; then
         local status
-        status=$(printf '%s' "$data" | jq -r '.status // "ok"' 2>/dev/null)
+        status=$(printf '%s' "$data" | jq -r '.status // empty' 2>/dev/null) || {
+            printf 'unknown'
+            return
+        }
         case "$status" in
-        ok | active) printf 'operational' ;;
-        notice) printf 'minor' ;;
+        ok) printf 'operational' ;;
+        active | notice) printf 'minor' ;;
         incident | outage) printf 'major' ;;
-        *) printf 'operational' ;;
+        *) printf 'unknown' ;;
         esac
         return
     fi
 
-    [[ "$data" == *'"status":"ok"'* ]] && printf 'operational' || printf 'minor'
+    if [[ "$data" == *'"status":"ok"'* ]]; then
+        printf 'operational'
+    elif [[ "$data" == *'"status":"active"'* || "$data" == *'"status":"notice"'* ]]; then
+        printf 'minor'
+    elif [[ "$data" == *'"status":"incident"'* || "$data" == *'"status":"outage"'* ]]; then
+        printf 'major'
+    else
+        printf 'unknown'
+    fi
 }
 
 _parse_heroku() {
@@ -225,12 +261,21 @@ _parse_heroku() {
 
     if has_cmd jq; then
         local issues
-        issues=$(printf '%s' "$data" | jq '[.status[] | select(.status != "green")] | length' 2>/dev/null)
-        [[ "${issues:-0}" -gt 0 ]] && printf 'minor' || printf 'operational'
+        issues=$(printf '%s' "$data" | jq -e 'if (type == "object" and (.status | type == "array") and ((.status | length) > 0)) then [.status[] | select(.status != "green")] | length else error("missing status") end' 2>/dev/null) || {
+            printf 'unknown'
+            return
+        }
+        [[ "$issues" -gt 0 ]] && printf 'minor' || printf 'operational'
         return
     fi
 
-    [[ "$data" == *'"status":"green"'* ]] && printf 'operational' || printf 'minor'
+    if [[ "$data" == *'"status":"green"'* ]]; then
+        printf 'operational'
+    elif [[ "$data" == *'"status":"'* ]]; then
+        printf 'minor'
+    else
+        printf 'unknown'
+    fi
 }
 
 _get_provider_status() {
@@ -303,6 +348,10 @@ plugin_get_health() {
 }
 
 plugin_get_context() {
+    [[ "$(plugin_data_get "all_unknown")" == "1" ]] && {
+        printf 'unknown'
+        return
+    }
     local severity
     severity=$(plugin_data_get "severity")
     case "$severity" in
@@ -386,16 +435,19 @@ plugin_collect() {
     done
 
     # Determine overall severity
-    local severity="ok"
+    local severity="ok" all_unknown="0"
+    [[ "$unknown_count" -gt 0 ]] && has_warning=true
     [[ "$has_warning" == "true" ]] && severity="warning"
     [[ "$has_error" == "true" ]] && severity="error"
     # If every provider returned unknown, treat as error so the renderer
     # uses the error color and the lifecycle marks the cache as stale.
     if ((attempted > 0 && unknown_count == attempted)); then
         severity="error"
+        all_unknown="1"
     fi
 
     plugin_data_set "severity" "$severity"
+    plugin_data_set "all_unknown" "$all_unknown"
     plugin_data_set "has_issues" "$([[ "$has_issues" == "true" || "$unknown_count" -gt 0 ]] && echo "1" || echo "0")"
     plugin_data_set "output" "$(join_with_separator ' ' "${output_parts[@]}")"
 

@@ -92,7 +92,7 @@ _check_gpg_card_prompt() {
         # macOS: check for pinentry-mac with card prompt
         pgrep -f "pinentry-mac" &>/dev/null || return 1
         # Verify it's actually waiting (has a window)
-        osascript -e 'tell application "System Events" to return (name of processes) contains "pinentry-mac"' 2>/dev/null | grep -q "true"
+        run_with_timeout 3 osascript -e 'tell application "System Events" to return (name of processes) contains "pinentry-mac"' 2>/dev/null | grep -q "true"
     else
         # Linux: check for pinentry with specific card-related environment
         local pinentry_pid
@@ -164,9 +164,7 @@ _check_scdaemon_signing() {
     # GETINFO scd_running returns quickly if not blocked
     # EPOCHREALTIME format: seconds.microseconds (e.g., 1704412800.123456)
     local start_us=${EPOCHREALTIME//./}
-    local timeout_cmd=""
-    has_cmd timeout && timeout_cmd="timeout 0.3" || { has_cmd gtimeout && timeout_cmd="gtimeout 0.3"; }
-    $timeout_cmd gpg-connect-agent "SCD GETINFO status" /bye &>/dev/null 2>&1
+    run_with_timeout 0.3 gpg-connect-agent "SCD GETINFO status" /bye &>/dev/null
     local result_code=$?
     local end_us=${EPOCHREALTIME//./}
 

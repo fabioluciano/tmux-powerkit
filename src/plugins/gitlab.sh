@@ -63,15 +63,19 @@ plugin_declare_options() {
 plugin_get_content_type() { printf 'dynamic'; }
 plugin_get_presence() { printf 'conditional'; }
 
+_is_gitlab_com_url() {
+    local url="${1:-}"
+    [[ -z "$url" ]] && url=$(get_option "url")
+    [[ "${url,,}" =~ ^https://gitlab\.com(:443)?(/|$) ]]
+}
+
 _is_authenticated() {
     # Check glab CLI authentication
     if has_cmd "glab"; then
-        glab auth status &>/dev/null && return 0
+        run_with_timeout 10 glab auth status &>/dev/null && return 0
     fi
     # Check for token option or env vars
-    printf -v token '%s' "$(get_option "token")"
-    [[ -n "$token" ]] && return 0
-    [[ -n "${GITLAB_TOKEN:-}" || -n "${GITLAB_PRIVATE_TOKEN:-}" ]] && return 0
+    _get_token >/dev/null && return 0
     return 1
 }
 
@@ -84,11 +88,13 @@ _has_repos_configured() {
 }
 
 _get_token() {
+    local target_url="${1:-}"
     printf -v token '%s' "$(get_option "token")"
     [[ -n "$token" ]] && {
         printf '%s' "$token"
         return 0
     }
+    _is_gitlab_com_url "$target_url" || return 1
     [[ -n "${GITLAB_TOKEN:-}" ]] && {
         printf '%s' "$GITLAB_TOKEN"
         return 0
@@ -204,7 +210,8 @@ _url_encode() {
 
 _make_gitlab_api_call() {
     local url="$1"
-    printf -v token '%s' "$(_get_token)"
+    local token
+    token=$(_get_token "$url") || return 1
     # PRIVATE-TOKEN is passed via curl --config (stdin) so it never
     # appears in process argv. The body returned here is the same
     # JSON shape as make_api_call would have given.
@@ -213,16 +220,23 @@ _make_gitlab_api_call() {
 
 _make_gitlab_head_call() {
     local url="$1"
-    printf -v token '%s' "$(_get_token)"
+    [[ "$url" =~ ^[Hh][Tt][Tt][Pp][Ss]://[^[:space:]]+$ ]] || return 1
+    local token
+    token=$(_get_token "$url") || return 1
+    token="${token//[$'\r\n']/}"
+    token="${token//\\/\\\\}"
+    token="${token//\"/\\\"}"
     # Same credential-safe transport for HEAD requests. The header is
     # forwarded via stdin; only the URL is in argv.
     printf 'header = "PRIVATE-TOKEN: %s"\nhead = true\n' "$token" |
-        curl -sf --config - --connect-timeout 5 --max-time 10 "$url" 2>/dev/null
+        curl -sf --proto =https --location --max-redirs 0 --config - \
+            --connect-timeout 5 --max-time 10 "$url" 2>/dev/null
 }
 
 _count_issues() {
     local project_encoded="$1"
     printf -v gitlab_url '%s' "$(get_option "url")"
+    gitlab_url="${gitlab_url%/}"
     # Use issues_statistics endpoint - more efficient than listing
     local url="${gitlab_url}/api/v4/projects/${project_encoded}/issues_statistics?scope=all"
     printf -v response '%s' "$(_make_gitlab_api_call "$url")"
@@ -242,7 +256,7 @@ _count_issues() {
 _count_mrs() {
     local project_encoded="$1"
     printf -v gitlab_url '%s' "$(get_option "url")"
-    local url="${gitlab_url}/api/v4/projects/${project_encoded}/merge_requests?state=opened&per_page=1"
+    gitlab_url="${gitlab_url%/}"
     printf -v response '%s' "$(_make_gitlab_head_call "$url")"
     [[ -z "$response" ]] && return 1
 
@@ -259,11 +273,11 @@ _fetch_via_glab_cli() {
     local issues=0 mrs=0
 
     if [[ "$show_mrs" == "true" ]]; then
-        mrs=$(glab mr list --assignee @me --state opened 2>/dev/null | grep -c '^[!#]' || true)
+        mrs=$(run_with_timeout 10 glab mr list --assignee @me --state opened 2>/dev/null | grep -c '^[!#]' || true)
     fi
 
     if [[ "$show_issues" == "true" ]]; then
-        issues=$(glab issue list --assignee @me --state opened 2>/dev/null | grep -c '^#' || true)
+        issues=$(run_with_timeout 10 glab issue list --assignee @me --state opened 2>/dev/null | grep -c '^#' || true)
     fi
 
     echo "$issues $mrs"

@@ -57,7 +57,7 @@ plugin_get_presence() { printf 'conditional'; }
 # disappears immediately when switching to a non-git directory
 plugin_should_be_active() {
     local path
-    path=$(tmux display-message -p '#{pane_current_path}' 2>/dev/null)
+    path=$(_get_context_pane_path)
     [[ -n "$path" ]] && git -C "$path" rev-parse --is-inside-work-tree &>/dev/null
 }
 
@@ -120,7 +120,8 @@ plugin_get_icon() {
 # =============================================================================
 
 plugin_collect() {
-    local path=$(tmux display-message -p '#{pane_current_path}' 2>/dev/null)
+    local path
+    path=$(_get_context_pane_path)
     [[ -z "$path" || ! -d "$path" ]] && return
 
     # Check if inside a git repository

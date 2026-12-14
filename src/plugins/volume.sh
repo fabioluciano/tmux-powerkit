@@ -135,11 +135,11 @@ _detect_audio_backend() {
 # =============================================================================
 
 _get_volume_macos() {
-    osascript -e 'output volume of (get volume settings)' 2>/dev/null
+    run_with_timeout 3 osascript -e 'output volume of (get volume settings)' 2>/dev/null
 }
 
 _is_muted_macos() {
-    [[ "$(osascript -e 'output muted of (get volume settings)' 2>/dev/null)" == "true" ]]
+    [[ "$(run_with_timeout 3 osascript -e 'output muted of (get volume settings)' 2>/dev/null)" == "true" ]]
 }
 
 # =============================================================================
@@ -236,7 +236,7 @@ plugin_collect() {
 
     if [[ "$backend" == "macos" ]]; then
         local res
-        res=$(osascript -e 'set s to get volume settings' -e '(output volume of s as text) & ":" & (output muted of s as text)' 2>/dev/null)
+        res=$(run_with_timeout 3 osascript -e 'set s to get volume settings' -e '(output volume of s as text) & ":" & (output muted of s as text)' 2>/dev/null)
         if [[ "$res" == *:* ]]; then
             volume="${res%%:*}"
             [[ "${res##*:}" == "true" ]] && muted=1 || muted=0

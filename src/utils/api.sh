@@ -52,6 +52,19 @@ api_fetch_with_retry() {
 # API Fetch with Authorization
 # =============================================================================
 
+# Check that an authenticated target URL uses HTTPS without whitespace/control chars.
+_api_require_https() {
+    [[ "${1:-}" =~ ^[Hh][Tt][Tt][Pp][Ss]://[^[:space:]]+$ ]]
+}
+
+# Strip CR/LF and escape backslashes/quotes for curl --config double-quoted strings.
+_api_escape_cfg_value() {
+    local v="${1//[$'\r\n']/}"
+    v="${v//\\/\\\\}"
+    v="${v//\"/\\\"}"
+    printf '%s' "$v"
+}
+
 # API fetch with authorization header
 # Usage: api_fetch_with_auth "https://api.example.com/endpoint" "Bearer token" [timeout]
 # Returns: Response body or empty string on failure
@@ -63,8 +76,11 @@ api_fetch_with_auth() {
     local auth="$2"
     local timeout="${3:-5}"
 
+    _api_require_https "$url" || return 1
+    auth=$(_api_escape_cfg_value "$auth")
+
     printf 'header = "Authorization: %s"\n' "$auth" | curl -s \
-        --config - \
+        --proto =https --location --max-redirs 0 --config - \
         --connect-timeout "$timeout" --max-time "$timeout" \
         "$url" 2>/dev/null
 }
@@ -87,6 +103,9 @@ make_api_call() {
     local auth_type="$2"
     local credential="$3"
     local timeout="${4:-5}"
+
+    _api_require_https "$url" || return 1
+    credential=$(_api_escape_cfg_value "$credential")
 
     # Route every credential through curl --config (stdin) so the
     # token never appears in process argv. The config body is built
@@ -116,12 +135,10 @@ make_api_call() {
     cfg_body+="header = \"${accept_header}\""$'\n'
 
     printf '%s' "$cfg_body" | curl -sf \
-        --config - \
-        --connect-timeout "$timeout" \
-        --max-time "$((timeout * 2))" \
+        --proto =https --location --max-redirs 0 --config - \
+        --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
         "$url" 2>/dev/null
 }
-
 # =============================================================================
 # Credential-Safe Transport
 # =============================================================================
@@ -134,8 +151,11 @@ make_api_call() {
 # Returns: response body; empty string on transport failure
 api_fetch_with_header_stdin() {
     local url="$1" header="$2" timeout="${3:-5}"
+    _api_require_https "$url" || return 1
+    header=$(_api_escape_cfg_value "$header")
     printf 'header = "%s"\n' "$header" |
-        curl -sf --config - --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
+        curl -sf --proto =https --location --max-redirs 0 --config - \
+            --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
             "$url" 2>/dev/null
 }
 
@@ -145,15 +165,18 @@ api_fetch_with_header_stdin() {
 # The temp file is created with mode 600 and removed via trap on return.
 api_fetch_with_basic_config() {
     local url="$1" user="$2" password="$3" timeout="${4:-5}"
+    _api_require_https "$url" || return 1
     local cfg
     cfg=$(mktemp "${TMPDIR:-/tmp}/powerkit-curl.XXXXXX") || return 1
     chmod 600 "$cfg"
     trap 'rm -f "${cfg:-}" 2>/dev/null; trap - RETURN' RETURN
-    printf -- '-u %s:%s\n' "$user" "$password" >"$cfg"
-    curl -sf --config "$cfg" --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
+    local userpass
+    userpass=$(_api_escape_cfg_value "${user//[$'\r\n']/}:${password//[$'\r\n']/}")
+    printf 'user = "%s"\n' "$userpass" >"$cfg"
+    curl -sf --proto =https --location --max-redirs 0 --config "$cfg" \
+        --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
         "$url" 2>/dev/null
 }
-
 # Fetch a URL with bearer token in Authorization header, passed via stdin.
 # Usage: api_fetch_with_bearer "url" "token" [timeout]
 api_fetch_with_bearer() {

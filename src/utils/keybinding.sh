@@ -77,7 +77,7 @@ _check_and_log_conflict() {
     local log_file="${cache_dir}/keybinding_conflicts.log"
 
     # Ensure cache directory exists
-    [[ -d "$cache_dir" ]] || mkdir -p "$cache_dir"
+    [[ -d "$cache_dir" ]] || (umask 077 && mkdir -p "$cache_dir")
 
     # Append to log file (just the conflict line, footer will be added later)
     {

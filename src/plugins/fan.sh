@@ -287,11 +287,12 @@ _get_fan_macos() {
 
 _get_cpu_temp_for_fan() {
     if is_macos; then
-        has_cmd powerkit-temperature && {
+        local powerkit_temp
+        if powerkit_temp=$(binary_get_path "powerkit-temperature"); then
             local t
-            t=$("${POWERKIT_ROOT}/bin/powerkit-temperature" 2>/dev/null)
+            t=$("$powerkit_temp" 2>/dev/null)
             [[ "$t" =~ ^[0-9]+$ ]] && printf '%d' "$t" && return
-        }
+        fi
         has_cmd osx-cpu-temp && osx-cpu-temp 2>/dev/null | grep -o '[0-9]*\.[0-9]*' | head -1 | cut -d. -f1 && return
     elif is_linux; then
         for zone in /sys/class/thermal/thermal_zone*/temp; do
@@ -333,7 +334,7 @@ _format_rpm() {
 
     case "$format" in
     number) printf '%s' "$rpm" ;;
-    krpm|icon_k)
+    krpm | icon_k)
         local k=$((rpm / 1000))
         local d=$(((rpm % 1000) / 100))
         printf '%d.%dk' "$k" "$d"

@@ -14,6 +14,7 @@ source_guard "theme_loader" && return 0
 . "${POWERKIT_ROOT}/src/core/options.sh"
 . "${POWERKIT_ROOT}/src/core/cache.sh"
 . "${POWERKIT_ROOT}/src/core/color_generator.sh"
+. "${POWERKIT_ROOT}/src/utils/strings.sh"
 
 # =============================================================================
 # Configuration (using defaults from defaults.sh)
@@ -25,10 +26,32 @@ _THEME_CACHE_KEY="current_theme"
 # Current loaded theme
 declare -g _CURRENT_THEME=""
 declare -g _CURRENT_VARIANT=""
+declare -g _CURRENT_THEME_PATH=""
 
 # Theme colors (populated by theme file)
 declare -gA THEME_COLORS=()
 
+# Required theme palette keys (matches theme_contract.sh)
+declare -gra _THEME_REQUIRED_COLORS=(
+    "statusbar-bg"
+    "statusbar-fg"
+    "session-bg"
+    "session-fg"
+    "session-prefix-bg"
+    "session-copy-bg"
+    "window-active-base"
+    "window-inactive-base"
+    "pane-border-active"
+    "pane-border-inactive"
+    "ok-base"
+    "good-base"
+    "info-base"
+    "warning-base"
+    "error-base"
+    "disabled-base"
+    "message-bg"
+    "message-fg"
+)
 # =============================================================================
 # Internal Functions
 # =============================================================================
@@ -82,10 +105,79 @@ _get_theme_path() {
     fi
 }
 
-# Validate theme file exists
+# Validate theme file exists and is readable
 _validate_theme() {
     local theme_path="$1"
     [[ -f "$theme_path" && -r "$theme_path" ]]
+}
+
+# Resolve canonical path (following symlinks) for cache identity
+_resolve_theme_path() {
+    local path="$1"
+    [[ -e "$path" ]] || {
+        printf '%s' "$path"
+        return 0
+    }
+
+    local dir base target
+    local depth=0
+    while [[ -L "$path" && $depth -lt 16 ]]; do
+        target=$(readlink "$path" 2>/dev/null) || break
+        if [[ "$target" == /* ]]; then
+            path="$target"
+        else
+            dir="${path%/*}"
+            [[ "$dir" == "$path" ]] && dir="."
+            path="${dir}/${target}"
+        fi
+        ((depth++))
+    done
+
+    dir=$(dirname -- "$path")
+    base=$(basename -- "$path")
+    if dir=$(cd -P -- "$dir" 2>/dev/null && pwd -P); then
+        printf '%s/%s' "$dir" "$base"
+    else
+        printf '%s' "$path"
+    fi
+}
+
+# Validate single color value (#RRGGBB, NONE, or default)
+_is_valid_palette_color() {
+    local color="$1"
+    [[ "$color" == "NONE" || "$color" == "default" || "$color" =~ ^#[0-9a-fA-F]{6}$ ]]
+}
+
+# Validate loaded THEME_COLORS palette
+_validate_theme_palette() {
+    [[ ${#THEME_COLORS[@]} -gt 0 ]] || return 1
+
+    local key val
+    for key in "${_THEME_REQUIRED_COLORS[@]}"; do
+        [[ -n "${THEME_COLORS[$key]:-}" ]] || return 1
+    done
+
+    for key in "${!THEME_COLORS[@]}"; do
+        val="${THEME_COLORS[$key]}"
+        if [[ "$key" == *-style ]]; then
+            [[ -n "$val" && "$val" != *$'\n'* ]] || return 1
+        elif ! _is_valid_palette_color "$val"; then
+            return 1
+        fi
+    done
+
+    return 0
+}
+
+# Reset active theme state so partial/invalid palettes never persist
+_reset_loaded_theme_state() {
+    _CURRENT_THEME=""
+    _CURRENT_VARIANT=""
+    _CURRENT_THEME_PATH=""
+    unset THEME_COLORS
+    declare -gA THEME_COLORS=()
+    clear_color_variants
+    declare -F color_reset_cycle_cache &>/dev/null && color_reset_cycle_cache
 }
 
 # =============================================================================
@@ -93,44 +185,16 @@ _validate_theme() {
 # =============================================================================
 
 # Load a theme
-# Usage: load_theme "tokyo-night" "night"
+# Usage: load_theme "tokyo-night" "night" [force_reload]
 load_theme() {
     local theme="${1:-${POWERKIT_DEFAULT_THEME}}"
     local variant="${2:-${POWERKIT_DEFAULT_THEME_VARIANT}}"
+    local force_reload="${3:-0}"
 
-    # Fast path: if same theme/variant is already in memory with colors+variants, reuse
-    if [[ "$_CURRENT_THEME" == "$theme" && "$_CURRENT_VARIANT" == "$variant" && ${#THEME_COLORS[@]} -gt 0 && ${#_COLOR_VARIANTS[@]} -gt 0 ]]; then
-        log_debug "theme_loader" "Using in-memory theme: $theme/$variant"
-        return 0
-    fi
-
-    # Try to load from color cache first
-    local cache_key="theme_colors__${theme}__${variant}"
-    local cached_colors
-    cached_colors=$(cache_get "$cache_key" 86400 2>/dev/null)  # 24h TTL
-    
-    if [[ -n "$cached_colors" ]]; then
-        log_debug "theme_loader" "Loading theme from cache: $theme/$variant"
-        deserialize_theme_colors "$cached_colors"
-        # Validate cache contents; if empty or corrupted, fall back to file load
-        if [[ ${#THEME_COLORS[@]} -gt 0 && ${#_COLOR_VARIANTS[@]} -gt 0 ]]; then
-            _CURRENT_THEME="$theme"
-            _CURRENT_VARIANT="$variant"
-            _save_theme_cache
-            log_debug "theme_loader" "Cache valid for: $theme/$variant"
-            return 0
-        else
-            log_warn "theme_loader" "Theme cache invalid/empty, reloading from file: $theme/$variant"
-            THEME_COLORS=()
-            clear_color_variants
-        fi
-    fi
-
-    # Get theme file path
+    # Resolve the file and fall back before computing the cache identity
     local theme_path
     theme_path=$(_get_theme_path "$theme" "$variant")
 
-    # Validate theme exists
     if ! _validate_theme "$theme_path"; then
         log_warn "theme_loader" "Theme not found: $theme/$variant, falling back to default"
         theme="${POWERKIT_DEFAULT_THEME}"
@@ -139,29 +203,82 @@ load_theme() {
 
         if ! _validate_theme "$theme_path"; then
             log_error "theme_loader" "Default theme not found: $theme_path"
+            _reset_loaded_theme_state
             return 1
         fi
     fi
 
-    # Clear existing colors
-    THEME_COLORS=()
+    local cache_key="theme_colors__${theme}__${variant}"
+    if [[ "$theme" == "custom" ]]; then
+        # A custom theme is its file: key on the path, and on the target of a
+        # symlink so that retargeting the link is a different theme.
+        [[ -L "$theme_path" ]] && theme_path=$(_resolve_theme_path "$theme_path")
+        cache_key+="__$(string_hash "$theme_path")"
+    fi
+    # shortcut: an edit that leaves the file older than its cache entry (cp -p,
+    # restored backup) needs reload_theme or the 24h cache expiry.
+    [[ "$theme_path" -nt "${_CACHE_DIR}/${cache_key//[^a-zA-Z0-9_-]/_}" ]] && force_reload=1
+
+    # Fast path: reuse the in-memory theme when it is this same file
+    if [[ "$force_reload" != "1" &&
+        "$_CURRENT_THEME" == "$theme" &&
+        "$_CURRENT_VARIANT" == "$variant" &&
+        "$_CURRENT_THEME_PATH" == "$theme_path" &&
+        ${#THEME_COLORS[@]} -gt 0 &&
+        ${#_COLOR_VARIANTS[@]} -gt 0 ]]; then
+        log_debug "theme_loader" "Using in-memory theme: $theme/$variant"
+        return 0
+    fi
+
+    # Try the color cache unless a reload is forced
+    if [[ "$force_reload" != "1" ]]; then
+        local cached_colors
+        cached_colors=$(cache_get "$cache_key" 86400 2>/dev/null)
+
+        if [[ -n "$cached_colors" ]]; then
+            log_debug "theme_loader" "Loading theme from cache: $theme/$variant"
+            deserialize_theme_colors "$cached_colors"
+            if _validate_theme_palette && [[ ${#_COLOR_VARIANTS[@]} -gt 0 ]]; then
+                _CURRENT_THEME="$theme"
+                _CURRENT_VARIANT="$variant"
+                _CURRENT_THEME_PATH="$theme_path"
+                declare -F color_reset_cycle_cache &>/dev/null && color_reset_cycle_cache
+                _save_theme_cache
+                log_debug "theme_loader" "Cache valid for: $theme/$variant"
+                return 0
+            else
+                log_warn "theme_loader" "Theme cache invalid/empty, reloading from file: $theme/$variant"
+                cache_clear "$cache_key"
+                _reset_loaded_theme_state
+            fi
+        fi
+    else
+        cache_clear "$cache_key"
+    fi
+
+    # Clear existing colors before sourcing
+    unset THEME_COLORS
+    declare -gA THEME_COLORS=()
     clear_color_variants
 
-    # Source theme file
     log_debug "theme_loader" "Loading theme from file: $theme_path"
     # shellcheck disable=SC1090
-    . "$theme_path"
+    if ! . "$theme_path" 2>/dev/null || ! _validate_theme_palette; then
+        log_error "theme_loader" "Invalid theme palette: $theme_path"
+        _reset_loaded_theme_state
 
-    # Validate THEME_COLORS was populated
-    if [[ ${#THEME_COLORS[@]} -eq 0 ]]; then
-        log_error "theme_loader" "Theme file did not define THEME_COLORS: $theme_path"
+        if [[ "$theme" != "${POWERKIT_DEFAULT_THEME}" || "$variant" != "${POWERKIT_DEFAULT_THEME_VARIANT}" ]]; then
+            log_warn "theme_loader" "Falling back to default theme: ${POWERKIT_DEFAULT_THEME}/${POWERKIT_DEFAULT_THEME_VARIANT}"
+            load_theme "${POWERKIT_DEFAULT_THEME}" "${POWERKIT_DEFAULT_THEME_VARIANT}" "$force_reload"
+            return $?
+        fi
         return 1
     fi
 
     # Generate color variants
     generate_color_variants
 
-    # Cache all colors (base + variants) in a single file
+    # Cache all colors (base + variants)
     local serialized
     serialized=$(serialize_theme_colors)
     cache_set "$cache_key" "$serialized"
@@ -173,11 +290,12 @@ load_theme() {
         log_debug "theme_loader" "Persisted theme cache: $cache_key"
     fi
 
-    # Update current theme
     _CURRENT_THEME="$theme"
     _CURRENT_VARIANT="$variant"
+    _CURRENT_THEME_PATH="$theme_path"
+    declare -F color_reset_cycle_cache &>/dev/null && color_reset_cycle_cache
 
-    # Save to cache
+    # Save resolved identity to cache
     _save_theme_cache
 
     log_info "theme_loader" "Loaded theme: $theme/$variant with ${#THEME_COLORS[@]} base colors + variants (cached)"
@@ -187,6 +305,7 @@ load_theme() {
 # Load theme from tmux options or cache
 # Usage: load_powerkit_theme
 load_powerkit_theme() {
+    local force_reload="${1:-0}"
     local theme variant
 
     # Try cache first
@@ -211,7 +330,7 @@ load_powerkit_theme() {
     theme="${theme:-${POWERKIT_DEFAULT_THEME}}"
     variant="${variant:-${POWERKIT_DEFAULT_THEME_VARIANT}}"
 
-    load_theme "$theme" "$variant"
+    load_theme "$theme" "$variant" "$force_reload"
 }
 
 # Get currently loaded theme info
@@ -287,9 +406,13 @@ is_theme_loaded() {
 
 # Reload current theme (useful after theme file changes)
 reload_theme() {
+    declare -F color_reset_cycle_cache &>/dev/null && color_reset_cycle_cache
+    cache_clear_prefix "theme_colors__"
+    _CURRENT_THEME_PATH=""
+
     if [[ -n "$_CURRENT_THEME" ]]; then
-        load_theme "$_CURRENT_THEME" "$_CURRENT_VARIANT"
+        load_theme "$_CURRENT_THEME" "$_CURRENT_VARIANT" 1
     else
-        load_powerkit_theme
+        load_powerkit_theme 1
     fi
 }

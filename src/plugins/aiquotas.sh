@@ -30,8 +30,8 @@
 #   * _health.sh  — _aiquotas_worst_health / _aiquotas_threshold_health
 #   * <provider>.sh — per-adapter files (anthropic, openai, deepseek, minimax, zai, kimicode, claudecode, xiaomi_mimo)
 #
-# HTTP collection uses _aiquotas_http_get, a single seam that can be intercepted
-# by an HTTP shim in tests/helpers/shims/curl (Todo 2) without modifying this file.
+# HTTP collection goes through _aiquotas_http_get_meta_authed, a single seam that
+# tests intercept with the curl shim in tests/helpers/shims/curl.
 # =============================================================================
 
 POWERKIT_ROOT="${POWERKIT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)}"
@@ -72,7 +72,7 @@ declare -gA AIQUOTAS_DEFAULT_URLS=(
 # Shared modules (eager source)
 # =============================================================================
 # Each module owns a focused concern and is loaded eagerly because the BATS
-# suite invokes _aiquotas_metrics_document / _aiquotas_http_get directly after
+# suite invokes _aiquotas_metrics_document / _aiquotas_http_get_meta_authed directly after
 # sourcing the entry point (no provider is loaded yet). source_guard inside
 # each module makes repeated sourcing a no-op.
 
@@ -333,6 +333,11 @@ plugin_collect() {
         rec_count="${rec_count:-0}"
         if [[ "$rec_count" -gt 0 ]]; then
             ((available++)) || true
+            # Records kept but the provider did not finish cleanly (e.g. a
+            # truncated cost report): visible as degraded / partial.
+            if [[ "$(jq -r '.status // "ok"' <<<"$outcome" 2>/dev/null)" != "ok" ]]; then
+                ((failed++)) || true
+            fi
         else
             # No records (unconfigured/unsupported/etc) — counted as failed
             # for the partial-success threshold; outcome already captures

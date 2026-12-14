@@ -6,11 +6,12 @@ on:
       - main
 
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
+  contents: read
 
 jobs:
+  ci:
+    uses: ./.github/workflows/ci.yml
+
   # Build binaries for each architecture in parallel
   build:
     name: Build (${{ matrix.suffix }})
@@ -86,7 +87,11 @@ jobs:
   # Single release job that waits for all builds
   release:
     name: Release
-    needs: build
+    needs: [build, ci]
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
     runs-on: ubuntu-latest
 
     steps:
@@ -110,7 +115,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v7
         with:
-          node-version: 'lts/*'
+          node-version: "lts/*"
 
       - name: Install Semantic Release
         run: |

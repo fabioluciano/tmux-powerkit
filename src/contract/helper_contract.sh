@@ -849,7 +849,7 @@ helper_get_cache_dir() {
     cache_base="$(dirname "$(get_cache_dir)")"
     local helper_cache="${cache_base}/helpers/${HELPER_SCRIPT_NAME}"
 
-    [[ -d "$helper_cache" ]] || mkdir -p "$helper_cache"
+    [[ -d "$helper_cache" ]] || (umask 077 && mkdir -p "$helper_cache")
     echo "$helper_cache"
 }
 

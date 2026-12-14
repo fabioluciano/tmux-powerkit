@@ -40,15 +40,6 @@ _container_runtime() {
     esac
 }
 
-_container_timeout() {
-    if has_cmd timeout; then
-        timeout 3 "$@"
-    elif has_cmd gtimeout; then
-        gtimeout 3 "$@"
-    else
-        "$@"
-    fi
-}
 
 plugin_check_dependencies() {
     local configured
@@ -120,14 +111,14 @@ plugin_collect() {
         return 0
     }
 
-    if ! _container_timeout "$runtime" info >/dev/null 2>&1; then
+    if ! run_with_timeout 3 "$runtime" info >/dev/null 2>&1; then
         plugin_data_set "available" "0"
         return 1
     fi
 
-    running=$(_container_timeout "$runtime" ps -q 2>/dev/null | wc -l | tr -d ' ')
-    total=$(_container_timeout "$runtime" ps -aq 2>/dev/null | wc -l | tr -d ' ')
-    unhealthy=$(_container_timeout "$runtime" ps --filter 'health=unhealthy' -q 2>/dev/null | wc -l | tr -d ' ')
+    running=$(run_with_timeout 3 "$runtime" ps -q 2>/dev/null | wc -l | tr -d ' ')
+    total=$(run_with_timeout 3 "$runtime" ps -aq 2>/dev/null | wc -l | tr -d ' ')
+    unhealthy=$(run_with_timeout 3 "$runtime" ps --filter 'health=unhealthy' -q 2>/dev/null | wc -l | tr -d ' ')
     [[ "$running" =~ ^[0-9]+$ && "$total" =~ ^[0-9]+$ && "$unhealthy" =~ ^[0-9]+$ ]] || return 1
     stopped=$((total - running))
 

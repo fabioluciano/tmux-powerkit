@@ -1,30 +1,38 @@
 #!/usr/bin/env bats
+
 load './helpers/test_helper.bash'
 
 setup() {
     setup_test_root
-    export XDG_STATE_HOME="$BATS_TEST_TMPDIR/state"
+    unset TMUX
     export LIVETENNIS_API_KEY="local-fixture-secret"
     export LIVETENNIS_TEST_PLAYER=""
-    export LIVETENNIS_TEST_PAYLOAD="$BATS_TEST_TMPDIR/result.json"
-    export LIVETENNIS_TEST_ARGS="$BATS_TEST_TMPDIR/args"
-    export LIVETENNIS_TEST_ENV="$BATS_TEST_TMPDIR/key-env"
-    export LIVETENNIS_TEST_EXIT=0
-    LIVETENNIS_TEST_REAL_PYTHON=$(command -v python3)
-    export LIVETENNIS_TEST_REAL_PYTHON
+    export LIVETENNIS_TEST_BODY="$BATS_TEST_TMPDIR/body.json"
+    export LIVETENNIS_TEST_CODE=200
+    export LIVETENNIS_TEST_LOG="$BATS_TEST_TMPDIR/curl"
     mock_dir="$BATS_TEST_TMPDIR/bin"
     mkdir -p "$mock_dir"
     export PATH="$mock_dir:$PATH"
-    cat >"$mock_dir/python3" <<'EOF'
+    # curl shim: records argv and the stdin header, writes the body to -o.
+    cat >"$mock_dir/curl" <<'EOF'
 #!/usr/bin/env bash
-printf '%s\0' "$@" >"$LIVETENNIS_TEST_ARGS"
-printf '%s' "${LIVETENNIS_API_KEY:-}" >"$LIVETENNIS_TEST_ENV"
-cat "$LIVETENNIS_TEST_PAYLOAD"
-exit "$LIVETENNIS_TEST_EXIT"
+printf '%s\n' "$@" >"$LIVETENNIS_TEST_LOG.argv"
+cat >"$LIVETENNIS_TEST_LOG.stdin"
+out=""
+while (($#)); do [[ "$1" == -o ]] && out="$2"; shift; done
+cat "$LIVETENNIS_TEST_BODY" >"$out"
+printf '%s' "$LIVETENNIS_TEST_CODE"
 EOF
-    chmod +x "$mock_dir/python3"
-    printf '%s\n' '{"text":"Tennis 3 live (05:42 UTC)","state":"active","health":"ok","context":"live","count":3,"partial":false,"snapshot_at":1791610920,"last_attempt":1791610920,"stale":false,"configured":true}' >"$LIVETENNIS_TEST_PAYLOAD"
+    chmod +x "$mock_dir/curl"
+    body '{"data":[
+        {"status":"live","players":{"p1":{"name":"Alcaraz"},"p2":{"name":"Sinner"}},
+         "score":{"games":[[6,3],[4,4]],"points":["30",null],"server":1}},
+        {"status":"live","players":{"p1":{"name":"Swiatek"},"p2":{"name":"Sabalenka"}},"score":null},
+        {"status":"upcoming","players":{}}],
+        "meta":{"total":2,"has_more":false}}'
 }
+
+body() { printf '%s\n' "$1" >"$LIVETENNIS_TEST_BODY"; }
 
 run_livetennis() {
     run bash -c '
@@ -36,7 +44,6 @@ run_livetennis() {
             case "$1" in
                 player) printf "%s" "$LIVETENNIS_TEST_PLAYER" ;;
                 icon) printf "T" ;;
-                cache_ttl) printf "60" ;;
                 *) printf "" ;;
             esac
         }
@@ -44,195 +51,109 @@ run_livetennis() {
     ' _ "$POWERKIT_ROOT" "$1"
 }
 
-@test "livetennis metadata identifies the plugin" {
-    run_livetennis 'plugin_get_metadata; printf "%s|%s" "$(metadata_get id)" "$(metadata_get name)"'
-    assert_success
-    assert_output --partial "livetennis|"
-    refute_output "livetennis|"
-}
+summary='plugin_collect || exit; printf "%s|%s|%s|%s" "$(plugin_render)" "$(plugin_get_state)" "$(plugin_get_health)" "$(plugin_get_context)"'
 
-@test "livetennis declares its player and cache options" {
+@test "livetennis declares a quota-safe cache TTL and needs curl and jq" {
     run_livetennis '
         declare_option() { printf "%s=%s:%s\n" "$1" "$2" "$3"; }
         plugin_declare_options
-    '
-    assert_success
-    assert_output --partial "player=string:"
-    assert_output --partial "cache_ttl=number:60"
-    assert_output --partial "icon=icon:"
-}
-
-@test "livetennis dependencies include Python and jq" {
-    run_livetennis '
-        require_cmd() { printf "%s\n" "$1"; }
+        require_cmd() { printf "dep=%s\n" "$1"; }
         plugin_check_dependencies
     '
     assert_success
-    assert_output --partial "python3"
-    assert_output --partial "jq"
+    assert_line "cache_ttl=number:900"
+    assert_line "dep=curl"
+    assert_line "dep=jq"
 }
 
-@test "livetennis fails dependency checks when Python is missing" {
-    run_livetennis '
-        require_cmd() { [[ "$1" != python3 ]]; }
-        plugin_check_dependencies
-    '
-    assert_failure
-}
-
-@test "livetennis fails dependency checks when jq is missing" {
-    run_livetennis '
-        require_cmd() { [[ "$1" != jq ]]; }
-        plugin_check_dependencies
-    '
-    assert_failure
-}
-
-@test "livetennis stores the collected snapshot and contract values" {
-    run_livetennis '
-        plugin_collect || exit
-        printf "%s|%s|%s|%s|%s|%s" "$(plugin_render)" \
-            "$(plugin_get_state)" "$(plugin_get_health)" "$(plugin_get_context)" \
-            "$(plugin_get_content_type)" "$(plugin_get_presence)"
-    '
+@test "livetennis renders the first live match with scores and the live count" {
+    run_livetennis "$summary"
     assert_success
-    assert_output "Tennis 3 live (05:42 UTC)|active|ok|live|dynamic|always"
+    assert_output "Alcaraz vs Sinner 6-4 3-4 (30-?) · 2 live|active|ok|live"
 }
 
-@test "livetennis reports missing credentials as a visible failure" {
+@test "livetennis filters by player, case-insensitively" {
+    export LIVETENNIS_TEST_PLAYER="sabalenka"
+    run_livetennis "$summary"
+    assert_output "Swiatek vs Sabalenka score unavailable · 2 live|active|ok|live"
+    export LIVETENNIS_TEST_PLAYER="nobody"
+    run_livetennis "$summary"
+    assert_output "No matching live matches · 2 live|active|ok|live"
+}
+
+@test "livetennis keeps an empty snapshot visible" {
+    body '{"data":[],"meta":{"has_more":false}}'
+    run_livetennis "$summary"
+    assert_output "No live matches · 0 live|active|ok|live"
+}
+
+@test "livetennis marks a truncated page as partial with warning health" {
+    body '{"data":[{"status":"live","players":{"p1":{"name":"A"},"p2":{"name":"B"}}}],"meta":{"total":5}}'
+    run_livetennis "$summary"
+    assert_output "A vs B score unavailable · 1 live (partial)|active|warning|partial"
+}
+
+@test "livetennis reports a missing or invalid key without calling the API" {
     unset LIVETENNIS_API_KEY
-    printf '%s\n' '{"text":"Tennis key missing","state":"failed","health":"error","context":"missing-key","count":0,"partial":false,"snapshot_at":0,"last_attempt":0,"stale":false,"configured":false}' >"$LIVETENNIS_TEST_PAYLOAD"
-    run_livetennis 'plugin_collect || exit; printf "%s|%s|%s" "$(plugin_render)" "$(plugin_get_state)" "$(plugin_get_health)"'
-    assert_success
-    assert_output "Tennis key missing|failed|error"
+    run_livetennis "$summary"
+    assert_output "Set LIVETENNIS_API_KEY|failed|error|unconfigured"
+    export LIVETENNIS_API_KEY=$'bad key\n'
+    run_livetennis "$summary"
+    assert_output "Invalid LIVETENNIS_API_KEY|failed|error|unconfigured"
+    [[ ! -e "$LIVETENNIS_TEST_LOG.argv" ]]
 }
 
-@test "livetennis keeps a successful empty snapshot visible" {
-    printf '%s\n' '{"text":"Tennis 0 live (05:42 UTC)","state":"active","health":"ok","context":"empty","count":0,"partial":false,"snapshot_at":1791610920,"last_attempt":1791610920,"stale":false,"configured":true}' >"$LIVETENNIS_TEST_PAYLOAD"
-    run_livetennis 'plugin_collect || exit; printf "%s|%s" "$(plugin_render)" "$(plugin_get_state)"'
+@test "livetennis sends the key on stdin only, over HTTPS without redirects" {
+    run_livetennis 'plugin_collect'
     assert_success
-    assert_output "Tennis 0 live (05:42 UTC)|active"
+    run grep -c "local-fixture-secret" "$LIVETENNIS_TEST_LOG.argv"
+    assert_output 0
+    grep -qx "X-API-Key: local-fixture-secret" "$LIVETENNIS_TEST_LOG.stdin"
+    grep -qx -- "=https" "$LIVETENNIS_TEST_LOG.argv"
+    grep -qx -- "--max-redirs" "$LIVETENNIS_TEST_LOG.argv"
 }
 
-@test "livetennis displays partial and stale snapshots with warning health" {
-    printf '%s\n' '{"text":"Tennis 3+ live (05:42 UTC, stale)","state":"degraded","health":"warning","context":"stale","count":3,"partial":true,"snapshot_at":1791610920,"last_attempt":1791611920,"stale":true,"configured":true}' >"$LIVETENNIS_TEST_PAYLOAD"
-    run_livetennis 'plugin_collect || exit; printf "%s|%s|%s" "$(plugin_render)" "$(plugin_get_state)" "$(plugin_get_health)"'
-    assert_success
-    assert_output "Tennis 3+ live (05:42 UTC, stale)|degraded|warning"
-}
-
-@test "livetennis passes a player name as one argument" {
-    export LIVETENNIS_TEST_PLAYER='-player with spaces; $(touch forbidden)'
-    run_livetennis '
-        plugin_collect || exit
-        mapfile -d "" -t args <"$LIVETENNIS_TEST_ARGS"
-        printf "%s|%s" "${#args[@]}" "${args[1]}"
-    '
-    assert_success
-    assert_output '2|--player=-player with spaces; $(touch forbidden)'
-    [ ! -e "$POWERKIT_ROOT/forbidden" ]
-}
-
-@test "livetennis keeps credentials out of helper command arguments" {
-    run_livetennis '
-        plugin_collect || exit
-        mapfile -d "" -t args <"$LIVETENNIS_TEST_ARGS"
-        for arg in "${args[@]}"; do
-            [[ "$arg" != *"$LIVETENNIS_API_KEY"* ]] || exit 1
-        done
-        [[ $(cat "$LIVETENNIS_TEST_ENV") == "$LIVETENNIS_API_KEY" ]]
-    '
-    assert_success
-    refute_output --partial "local-fixture-secret"
-}
-
-@test "livetennis render and metadata reads do not fetch another snapshot" {
-    run_livetennis '
-        plugin_collect || exit
-        rm "$LIVETENNIS_TEST_ARGS"
-        plugin_render
-        plugin_get_state
-        plugin_get_health
-        plugin_get_context
-        plugin_get_icon
-        [[ ! -e "$LIVETENNIS_TEST_ARGS" ]]
-    '
-    assert_success
-}
-
-@test "livetennis uses its configured icon independently of health" {
-    run_livetennis '
-        plugin_get_health() { printf error; return 1; }
-        plugin_get_icon
-    '
-    assert_success
-    assert_output "T"
-}
-
-@test "livetennis renders plain text without tmux formatting" {
+@test "livetennis redacts the key and strips control and tmux characters from names" {
+    body '{"data":[{"status":"live","players":{"p1":{"name":"X local-fixture-secret"},"p2":{"name":"#[fg=red]|Bad\u0007"}}}]}'
     run_livetennis 'plugin_collect || exit; plugin_render'
+    assert_output "X [redacted] vs [fg=red] Bad score unavailable · 1 live"
+}
+
+@test "livetennis failures keep the previous data for the lifecycle" {
+    run_livetennis '
+        plugin_collect || exit
+        for case in "500|{}" "200|{broken" "200|{}" "200|{\"data\":[{\"status\":\"odd\"}]}" \
+                    "200|{\"data\":[{\"status\":\"live\",\"score\":{\"games\":[[1],[1,2]]}}]}"; do
+            export LIVETENNIS_TEST_CODE="${case%%|*}"
+            printf "%s\n" "${case#*|}" >"$LIVETENNIS_TEST_BODY"
+            plugin_collect && exit 1
+        done
+        printf "%s|%s" "$(plugin_render)" "$(plugin_get_state)"
+    '
     assert_success
-    assert_output "Tennis 3 live (05:42 UTC)"
+    assert_output "Alcaraz vs Sinner 6-4 3-4 (30-?) · 2 live|active"
+}
+
+@test "livetennis render and state reads do not call the API" {
+    run_livetennis '
+        plugin_collect || exit
+        rm "$LIVETENNIS_TEST_LOG.argv"
+        plugin_render >/dev/null; plugin_get_state >/dev/null; plugin_get_health >/dev/null
+        plugin_get_context >/dev/null; plugin_get_icon >/dev/null
+        [[ ! -e "$LIVETENNIS_TEST_LOG.argv" ]]
+    '
+    assert_success
+}
+
+@test "livetennis renders plain text and uses its configured icon" {
+    run_livetennis 'plugin_collect || exit; plugin_render; printf "\n%s" "$(plugin_get_icon)"'
     refute_output --partial '#['
+    assert_line --index 1 "T"
 }
 
-@test "livetennis leaves collected data intact when the helper crashes" {
-    run_livetennis '
-        plugin_collect || exit
-        export LIVETENNIS_TEST_EXIT=1
-        plugin_collect && exit 1
-        printf "%s|%s" "$(plugin_render)" "$(plugin_get_state)"
-    '
-    assert_success
-    assert_output "Tennis 3 live (05:42 UTC)|active"
-}
-
-@test "livetennis rejects malformed JSON without replacing the snapshot" {
-    run_livetennis '
-        plugin_collect || exit
-        printf "{broken\n" >"$LIVETENNIS_TEST_PAYLOAD"
-        plugin_collect && exit 1
-        printf "%s|%s" "$(plugin_render)" "$(plugin_get_state)"
-    '
-    assert_success
-    assert_output "Tennis 3 live (05:42 UTC)|active"
-}
-
-@test "livetennis rejects incomplete JSON without replacing the snapshot" {
-    run_livetennis '
-        plugin_collect || exit
-        printf "{}\n" >"$LIVETENNIS_TEST_PAYLOAD"
-        plugin_collect && exit 1
-        printf "%s|%s" "$(plugin_render)" "$(plugin_get_state)"
-    '
-    assert_success
-    assert_output "Tennis 3 live (05:42 UTC)|active"
-}
-
-@test "livetennis rejects invalid state values" {
-    printf '%s\n' '{"text":"Tennis invalid","state":"unknown","health":"ok","context":"live","count":0,"partial":false,"snapshot_at":0,"last_attempt":0,"stale":false,"configured":true}' >"$LIVETENNIS_TEST_PAYLOAD"
-    run_livetennis 'plugin_collect'
-    assert_failure
-}
-
-@test "livetennis rejects invalid health values" {
-    printf '%s\n' '{"text":"Tennis invalid","state":"active","health":"unknown","context":"live","count":0,"partial":false,"snapshot_at":0,"last_attempt":0,"stale":false,"configured":true}' >"$LIVETENNIS_TEST_PAYLOAD"
-    run_livetennis 'plugin_collect'
-    assert_failure
-}
-
-@test "livetennis cache passes its Python regression suite" {
-    cd "$POWERKIT_ROOT"
-    run "$LIVETENNIS_TEST_REAL_PYTHON" -m unittest discover -s tests -p livetennis_cache_test.py -v
-    assert_success
-    assert_output --partial "OK"
-}
-
-@test "livetennis command reports a missing key through the real helper" {
+@test "livetennis command reports a missing key through the real executor" {
     unset LIVETENNIS_API_KEY
-    export PATH="${PATH#"$mock_dir:"}"
     run "$POWERKIT_ROOT/bin/powerkit-plugin" livetennis
     assert_success
-    assert_output "Set LIVETENNIS_API_KEY"
-    [ ! -e "$XDG_STATE_HOME/tmux-powerkit/livetennis/state.json" ]
+    assert_output --partial "Set LIVETENNIS_API_KEY"
 }

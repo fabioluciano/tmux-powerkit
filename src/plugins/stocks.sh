@@ -135,7 +135,7 @@ _fetch_stock_price() {
     local symbol="$1"
 
     # Using Yahoo Finance API (unofficial but reliable)
-    local url="https://query1.finance.yahoo.com/v8/finance/chart/${symbol}?interval=1d&range=1d"
+    local url="https://query1.finance.yahoo.com/v8/finance/chart/$(url_encode "$symbol")?interval=1d&range=1d"
 
     local response
     response=$(safe_curl "$url" 10 \

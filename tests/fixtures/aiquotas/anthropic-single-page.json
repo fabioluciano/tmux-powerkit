@@ -6,11 +6,13 @@
       "results": [
         {
           "model": "claude-sonnet-4-5",
-          "input_tokens": 1200,
+          "uncached_input_tokens": 1200,
           "output_tokens": 800,
-          "cache_creation_input_tokens": 100,
-          "cache_read_input_tokens": 50,
-          "requests": 12
+          "cache_creation": {
+            "ephemeral_5m_input_tokens": 60,
+            "ephemeral_1h_input_tokens": 40
+          },
+          "cache_read_input_tokens": 50
         }
       ]
     }

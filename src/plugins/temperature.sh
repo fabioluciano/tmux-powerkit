@@ -43,7 +43,7 @@ plugin_get_metadata() {
 
 plugin_check_dependencies() {
     if is_linux; then
-        require_cmd "sensors" 1  # Optional, can use sysfs
+        require_cmd "sensors" 1 # Optional, can use sysfs
     elif is_macos; then
         # macOS: prefer native binary (downloaded on-demand from releases)
         # Falls back to osx-cpu-temp/smctemp/iStats if binary not available
@@ -140,7 +140,7 @@ _get_temp_linux_sys() {
 
     local temp_milli
     temp_milli=$(<"$thermal_zone")
-    [[ -n "$temp_milli" && "$temp_milli" =~ ^[0-9]+$ ]] && \
+    [[ -n "$temp_milli" && "$temp_milli" =~ ^[0-9]+$ ]] &&
         awk "BEGIN {printf \"%.0f\", $temp_milli / 1000}"
 }
 
@@ -183,42 +183,42 @@ _get_temp_linux() {
     local temp=""
 
     case "$source" in
-        cpu|coretemp)
-            temp=$(_get_temp_hwmon_by_name "coretemp") ||
+    cpu | coretemp)
+        temp=$(_get_temp_hwmon_by_name "coretemp") ||
             temp=$(_get_temp_hwmon_by_name "k10temp") ||
             temp=$(_get_temp_hwmon_by_name "zenpower") ||
             temp=$(_get_temp_thermal_zone_by_type "x86_pkg_temp") ||
             temp=$(_get_temp_thermal_zone_by_type "TCPU") ||
             temp=$(_get_temp_hwmon_by_name "dell_smm") ||
             temp=$(_get_temp_linux_hwmon)
-            ;;
-        cpu-pkg|x86_pkg_temp)
-            temp=$(_get_temp_thermal_zone_by_type "x86_pkg_temp") ||
+        ;;
+    cpu-pkg | x86_pkg_temp)
+        temp=$(_get_temp_thermal_zone_by_type "x86_pkg_temp") ||
             temp=$(_get_temp_hwmon_by_name "coretemp")
-            ;;
-        cpu-acpi|tcpu)
-            temp=$(_get_temp_thermal_zone_by_type "TCPU")
-            ;;
-        nvme|ssd)
-            temp=$(_get_temp_hwmon_by_name "nvme")
-            ;;
-        wifi|wireless|iwlwifi)
-            temp=$(_get_temp_hwmon_by_name "iwlwifi_1") ||
+        ;;
+    cpu-acpi | tcpu)
+        temp=$(_get_temp_thermal_zone_by_type "TCPU")
+        ;;
+    nvme | ssd)
+        temp=$(_get_temp_hwmon_by_name "nvme")
+        ;;
+    wifi | wireless | iwlwifi)
+        temp=$(_get_temp_hwmon_by_name "iwlwifi_1") ||
             temp=$(_get_temp_thermal_zone_by_type "iwlwifi_1")
-            ;;
-        acpi|ambient|chassis)
-            temp=$(_get_temp_thermal_zone_by_type "INT3400 Thermal") ||
+        ;;
+    acpi | ambient | chassis)
+        temp=$(_get_temp_thermal_zone_by_type "INT3400 Thermal") ||
             temp=$(_get_temp_linux_sys)
-            ;;
-        dell|dell_smm)
-            temp=$(_get_temp_hwmon_by_name "dell_smm") ||
+        ;;
+    dell | dell_smm)
+        temp=$(_get_temp_hwmon_by_name "dell_smm") ||
             temp=$(_get_temp_hwmon_by_name "dell_ddv")
-            ;;
-        auto|*)
-            temp=$(_get_temp_linux_hwmon) ||
+        ;;
+    auto | *)
+        temp=$(_get_temp_linux_hwmon) ||
             temp=$(_get_temp_linux_sys) ||
             temp=$(_get_temp_linux_sensors)
-            ;;
+        ;;
     esac
 
     [[ -n "$temp" ]] && printf '%s' "$temp"
@@ -231,43 +231,45 @@ _get_temp_linux() {
 _get_temp_macos() {
     local source="$1"
     local temp
-    local powerkit_temp="${POWERKIT_ROOT}/bin/powerkit-temperature"
+    local powerkit_temp
 
     # Try powerkit-temperature first (works on Apple Silicon and Intel)
-    if [[ -x "$powerkit_temp" ]]; then
+    if powerkit_temp=$(binary_get_path "powerkit-temperature"); then
         case "$source" in
-            auto|"")
-                # Default: highest temperature
-                temp=$("$powerkit_temp" 2>/dev/null)
-                ;;
-            cpu-cluster|cpu)
-                # CPU cluster (P-Cluster for Apple Silicon)
-                temp=$("$powerkit_temp" -s Tp0f 2>/dev/null)
-                [[ -z "$temp" || "$temp" == "-1" ]] && temp=$("$powerkit_temp" -s TC0P 2>/dev/null)
-                ;;
-            gpu)
-                # GPU
-                temp=$("$powerkit_temp" -s Tg0j 2>/dev/null)
-                [[ -z "$temp" || "$temp" == "-1" ]] && temp=$("$powerkit_temp" -s TG0D 2>/dev/null)
-                ;;
-            soc)
-                # SoC (Apple Silicon only)
-                temp=$("$powerkit_temp" -s Ts0S 2>/dev/null)
-                ;;
-            battery)
-                # Battery
-                temp=$("$powerkit_temp" -s TB0T 2>/dev/null)
-                ;;
-            wifi)
-                # WiFi module
-                temp=$("$powerkit_temp" -s TW0P 2>/dev/null)
-                ;;
-            *)
-                # Specific SMC key (e.g., Tp0f, TC0P)
-                temp=$("$powerkit_temp" -s "$source" 2>/dev/null)
-                ;;
+        auto | "")
+            # Default: highest temperature
+            temp=$("$powerkit_temp" 2>/dev/null)
+            ;;
+        cpu-cluster | cpu)
+            # CPU cluster (P-Cluster for Apple Silicon)
+            temp=$("$powerkit_temp" -s Tp0f 2>/dev/null)
+            [[ -z "$temp" || "$temp" == "-1" ]] && temp=$("$powerkit_temp" -s TC0P 2>/dev/null)
+            ;;
+        gpu)
+            # GPU
+            temp=$("$powerkit_temp" -s Tg0j 2>/dev/null)
+            [[ -z "$temp" || "$temp" == "-1" ]] && temp=$("$powerkit_temp" -s TG0D 2>/dev/null)
+            ;;
+        soc)
+            # SoC (Apple Silicon only)
+            temp=$("$powerkit_temp" -s Ts0S 2>/dev/null)
+            ;;
+        battery)
+            # Battery
+            temp=$("$powerkit_temp" -s TB0T 2>/dev/null)
+            ;;
+        wifi)
+            # WiFi module
+            temp=$("$powerkit_temp" -s TW0P 2>/dev/null)
+            ;;
+        *)
+            # Specific SMC key (e.g., Tp0f, TC0P)
+            temp=$("$powerkit_temp" -s "$source" 2>/dev/null)
+            ;;
         esac
-        [[ -n "$temp" && "$temp" =~ ^[0-9]+$ ]] && { printf '%s' "$temp"; return 0; }
+        [[ -n "$temp" && "$temp" =~ ^[0-9]+$ ]] && {
+            printf '%s' "$temp"; return 0
+        }
     fi
 
     # Fallback: Try osx-cpu-temp (Intel only)
@@ -276,13 +278,17 @@ _get_temp_macos() {
         output=$(osx-cpu-temp 2>/dev/null)
         # Output format: "XX.X°C"
         temp="${output%%°*}"
-        [[ -n "$temp" ]] && { printf '%.0f' "$temp" 2>/dev/null; return 0; }
+        [[ -n "$temp" ]] && {
+            printf '%.0f' "$temp" 2>/dev/null; return 0
+        }
     fi
 
     # Fallback: Try smctemp
     if has_cmd smctemp; then
         temp=$(smctemp -c 2>/dev/null | head -1)
-        [[ -n "$temp" ]] && { printf '%.0f' "$temp" 2>/dev/null; return 0; }
+        [[ -n "$temp" ]] && {
+            printf '%.0f' "$temp" 2>/dev/null; return 0
+        }
     fi
 
     return 1
@@ -331,7 +337,9 @@ plugin_get_presence() {
 plugin_get_state() {
     local available temp_c hide_below
     available=$(plugin_data_get "available")
-    [[ "$available" != "1" ]] && { printf 'inactive'; return; }
+    [[ "$available" != "1" ]] && {
+        printf 'inactive'; return
+    }
 
     hide_below=$(get_option "hide_below_threshold")
     if [[ -n "$hide_below" ]]; then
@@ -367,9 +375,9 @@ plugin_get_context() {
     health=$(plugin_get_health)
 
     case "$health" in
-        error)   printf 'hot' ;;
-        warning) printf 'warm' ;;
-        *)       printf 'normal' ;;
+    error) printf 'hot' ;;
+    warning) printf 'warm' ;;
+    *) printf 'normal' ;;
     esac
 }
 
@@ -384,11 +392,11 @@ plugin_get_icon() {
     crit_th=$(get_option "critical_threshold")
 
     # Data-based icon selection (contract: icon must not call plugin_get_health)
-    if (( ${temperature:-0} >= ${crit_th:-85} )); then
+    if ((${temperature:-0} >= ${crit_th:-85})); then
         local icon_hot
         icon_hot=$(get_option "icon_hot")
         [[ -n "$icon_hot" ]] && printf '%s' "$icon_hot" || get_option "icon"
-    elif (( ${temperature:-0} >= ${warn_th:-70} )); then
+    elif ((${temperature:-0} >= ${warn_th:-70})); then
         local icon_warn
         icon_warn=$(get_option "icon_warning")
         [[ -n "$icon_warn" ]] && printf '%s' "$icon_warn" || get_option "icon"
@@ -423,7 +431,7 @@ plugin_render() {
 
     # Hide if below threshold (plugin-specific behavior)
     if [[ -n "$hide_below_converted" && "$display_temp" -lt "$hide_below_converted" ]]; then
-        return  # Output nothing
+        return # Output nothing
     fi
 
     # Note: show_only_on_threshold is handled by renderer via health
@@ -439,4 +447,3 @@ plugin_render() {
 # =============================================================================
 # Initialize Plugin
 # =============================================================================
-

@@ -49,6 +49,11 @@ _network_make_api_call() {
     local token="$3"
     local timeout="${4:-5}"
 
+    [[ "$url" =~ ^[Hh][Tt][Tt][Pp][Ss]://[^[:space:]]+$ ]] || return 1
+    token="${token//[$'\r\n']/}"
+    token="${token//\\/\\\\}"
+    token="${token//\"/\\\"}"
+
     local cfg_body=""
     if [[ -n "$token" ]]; then
         case "$auth_type" in
@@ -72,14 +77,13 @@ _network_make_api_call() {
 
     if [[ -z "$cfg_body" ]]; then
         curl -sf \
-            --connect-timeout "$timeout" \
-            --max-time "$((timeout * 2))" \
+            --proto =https --location --max-redirs 0 \
+            --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
             "$url" 2>/dev/null
     else
         printf '%s' "$cfg_body" | curl -sf \
-            --config - \
-            --connect-timeout "$timeout" \
-            --max-time "$((timeout * 2))" \
+            --proto =https --location --max-redirs 0 --config - \
+            --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
             "$url" 2>/dev/null
     fi
 }
@@ -101,16 +105,17 @@ safe_curl_with_auth() {
     local userpass="$1"
     local url="$2"
     local timeout="${3:-5}"
+    [[ "$url" =~ ^[Hh][Tt][Tt][Pp][Ss]://[^[:space:]]+$ ]] || return 1
+    userpass="${userpass//[$'\r\n']/}"
     shift 3 2>/dev/null || shift 2
     local -a extra_args=("$@")
     local auth_header
-    auth_header=$(printf '%s' "$userpass" | base64 | tr -d '\n')
+    auth_header=$(printf '%s' "$userpass" | base64 | tr -d '\r\n')
     {
         printf 'header = "Authorization: Basic %s"\n' "$auth_header"
     } | curl -sf \
-        --config - \
-        --connect-timeout "$timeout" \
-        --max-time "$((timeout * 2))" \
+        --proto =https --location --max-redirs 0 --config - \
+        --connect-timeout "$timeout" --max-time "$((timeout * 2))" \
         "${extra_args[@]}" \
         "$url" 2>/dev/null
 }

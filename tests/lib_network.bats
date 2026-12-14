@@ -216,7 +216,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        _network_make_api_call "http://test" "bearer" "mytoken" 5
+        _network_make_api_call "https://test" "bearer" "mytoken" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: header = \"Authorization: Bearer mytoken\""
@@ -239,7 +239,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        _network_make_api_call "http://test" "github" "ghp_xxx" 5
+        _network_make_api_call "https://test" "github" "ghp_xxx" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: header = \"Authorization: token ghp_xxx\""
@@ -262,7 +262,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        _network_make_api_call "http://test" "private-token" "glpat_xxx" 5
+        _network_make_api_call "https://test" "private-token" "glpat_xxx" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: header = \"PRIVATE-TOKEN: glpat_xxx\""
@@ -285,7 +285,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        _network_make_api_call "http://test" "basic" "user:pass" 5
+        _network_make_api_call "https://test" "basic" "user:pass" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: user = \"user:pass\""
@@ -302,7 +302,7 @@ echo "wrapper works"')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        make_api_call "http://test" "bearer" "tok" 5
+        make_api_call "https://test" "bearer" "tok" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output "wrapper works"

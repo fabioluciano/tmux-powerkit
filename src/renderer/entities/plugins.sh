@@ -28,8 +28,8 @@ plugins_render() {
     # side parameter determines separator direction in powerkit-render
     local side="${1:-right}"
 
-    # Pass side to powerkit-render so it knows which direction separators should point
-    printf '#(%s %s)' "${POWERKIT_ROOT}/bin/powerkit-render" "$side"
+    # Pass side and tmux pane_id to powerkit-render so context-sensitive caches stay pane-scoped
+    printf '#(%s %s #{pane_id})' "${POWERKIT_ROOT}/bin/powerkit-render" "$side"
 }
 
 # Get the background color of plugins

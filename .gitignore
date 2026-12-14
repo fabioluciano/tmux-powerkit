@@ -34,3 +34,6 @@ package-lock.json
 *.bak
 *~
 .omc
+
+# Local secrets
+config/mimo_cookies.env

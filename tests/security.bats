@@ -28,11 +28,10 @@ setup() {
     [[ "$output" -gt 0 ]]
 }
 
-@test "lifecycle ignores invalid internal plugin names" {
+@test "lifecycle rejects traversal names before sourcing a plugin" {
     run bash -c '
-        source "$1/src/core/bootstrap.sh"
-        _register_plugin "../core/lifecycle"
-        [[ -z "${_PLUGINS[../core/lifecycle]+x}" ]]
-    ' _ "$POWERKIT_ROOT"
-    assert_success
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh"
+        collect_plugin_render_data "../core/lifecycle"
+    '
+    assert_failure
 }

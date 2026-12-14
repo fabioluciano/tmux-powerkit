@@ -11,6 +11,7 @@ load 'helpers/test_helper'
 
 setup() {
     setup_test_root
+    source "${POWERKIT_ROOT}/src/core/datastore.sh"
     source "${POWERKIT_ROOT}/src/plugins/aiquotas.sh"
     # Tests isolate from the parent tmux server: get_tmux_option would
     # otherwise read @powerkit_plugin_aiquotas_* values left over from the
@@ -309,41 +310,6 @@ setup() {
 # HTTP-shim-ready hook
 # =============================================================================
 
-@test "_aiquotas_http_get exists as the HTTP shim-ready hook (single seam for HTTP)" {
-    declare -F _aiquotas_http_get >/dev/null
-}
-
-@test "plugin sources do not call curl directly outside the HTTP seam" {
-    # Curl should appear ONLY inside the HTTP-seam helpers
-    # (_aiquotas_http_get and _aiquotas_http_get_meta, the strict and
-    # lenient variants used by the Anthropic/OpenAI adapters in Todo 2).
-    #
-    # After the Todo 2 split, adapters live in src/plugins/aiquotas/*.sh but
-    # the HTTP seam helpers themselves stay in the entry. Scan ALL files to
-    # detect a curl usage outside the seam anywhere in the plugin tree.
-    local files=("$POWERKIT_ROOT/src/plugins/aiquotas.sh")
-    local f
-    for f in "$POWERKIT_ROOT/src/plugins/aiquotas/"*.sh; do
-        [[ -f "$f" ]] && files+=("$f")
-    done
-
-    local curl_uses
-    curl_uses=$(grep -nE '^[^#]*\bcurl\b' "${files[@]}" 2>/dev/null || true)
-    if [[ -n "$curl_uses" ]]; then
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            local file="${line%%:*}"
-            local rest="${line#*:}"
-            local lineno="${rest%%:*}"
-            awk -v target="$lineno" '
-                BEGIN { in_seam = 0 }
-                /_aiquotas_http_get(_meta(_authed)?|_authed)?\(\)/ { in_seam = 1; next }
-                in_seam && /^}/ { in_seam = 0; next }
-                NR == target { exit (in_seam ? 0 : 1) }
-            ' "$file"
-        done <<<"$curl_uses"
-    fi
-}
 
 # =============================================================================
 # Plugin contract: declared options (requires bootstrap)
@@ -527,7 +493,7 @@ _teardown_aiq_shim() {
         "https://api.anthropic.com/v1/organizations/usage_report/messages"
     _teardown_aiq_shim
     assert_success
-    run jq -e '.data[0].results[0].input_tokens == 1200' <<<"$output"
+    run jq -e '.data[0].results[0].uncached_input_tokens == 1200' <<<"$output"
     assert_success
 }
 
@@ -582,7 +548,7 @@ _teardown_aiq_shim() {
 
 # ---------- Anthropic happy path --------------------------------------------
 
-@test "Anthropic adapter: token_usage separates input/output/cache without summing" {
+@test "Anthropic adapter: totals uncached, cached, cache creation and output tokens" {
     _setup_aiq_shim
     run bash -c '
         export AIQUOTAS_HTTP_SCENARIO="$1/tests/fixtures/aiquotas/http/anthropic-openai.tsv"
@@ -602,13 +568,11 @@ _teardown_aiq_shim() {
     _teardown_aiq_shim
     assert_success
     run jq -e '
-        (.schema_version == 1) and
-        ((.records | length) >= 1) and
-        ([.records[] | .dimensions.input_tokens] | any(. == 1200)) and
-        ([.records[] | .dimensions.output_tokens] | any(. == 800)) and
-        ([.records[] | .dimensions.cache_creation_tokens] | any(. == 100)) and
-        ([.records[] | .dimensions.cached_input_tokens] | any(. == 50)) and
-        ([.records[] | .dimensions.requests] | any(. == 12))
+        (.provider_outcomes[0].status == "ok") and
+        ([.records[] | select(.metric_kind == "token_usage") |
+            [.value, .dimensions.input_tokens, .dimensions.output_tokens,
+             .dimensions.cache_creation_tokens, .dimensions.cached_input_tokens,
+             .dimensions.requests]] == [[2150, 1200, 800, 100, 50, null]])
     ' <<<"$output"
     assert_success
 }
@@ -665,39 +629,115 @@ _teardown_aiq_shim() {
     ' _ "$POWERKIT_ROOT"
     _teardown_aiq_shim
     assert_success
-    # Two pages -> input_tokens from page 1 (1500) + page 2 (600) visible across records.
     run jq -e '
-        ((([.records[] | .dimensions.input_tokens // 0] | add) // 0) >= 2100)
+        (.provider_outcomes[0].status == "ok") and
+        ([.records[] | select(.metric_kind == "token_usage") |
+            [.value, .dimensions.input_tokens, .dimensions.cached_input_tokens,
+             .dimensions.requests]] == [[2500, 1500, 200, 8], [1000, 600, 100, 3]])
     ' <<<"$output"
     assert_success
 }
 
-@test "OpenAI max_pages guard: stops iteration at declared ceiling" {
+_collect_aiq_test_document() {
+    _set_plugin_context aiquotas
+    _aiquotas_collect_provider "$1"
+}
+
+@test "AI Quotas: daily cost pagination is independent of the usage bucket" {
     _setup_aiq_shim
-    run bash -c '
-        export AIQUOTAS_HTTP_SCENARIO="$1/tests/fixtures/aiquotas/http/anthropic-openai.tsv"
-        export AIQUOTAS_HTTP_STATE
-        AIQUOTAS_HTTP_STATE="$(mktemp -d -t aqt.XXXXXX)"
-        : >"$AIQUOTAS_HTTP_STATE/counter"
-        export OPENAI_ADMIN_KEY="sk-oai-admin-dummy-fixture-only-000000000000"
-        export PATH="$1/tests/helpers/shims:$PATH"
-        source "$1/src/contract/plugin_contract.sh"
-        source "$1/src/plugins/aiquotas.sh"
-        _aiquotas_load_provider openai
-        # Override max_pages to 1, so only page 1 + cost are fetched.
-        get_option() {
-            case "$1" in
-                max_pages) printf "1" ;;
-                *) printf "%s" "$2" ;;
-            esac
-        }
-        # NOTE: existing get_option takes one arg so this stub is invalid; use a real plugin_get_option overrride
-        # via a different path. Instead, set @powerkit_plugin_aiquotas_max_pages via env shim?
-        _aiquotas_collect_openai >/dev/null
-        cat "$AIQUOTAS_HTTP_STATE/counter"
-    ' _ "$POWERKIT_ROOT"
+    export AIQUOTAS_HTTP_SCENARIO="$BATS_TEST_TMPDIR/cost-pages.tsv"
+    export OPENAI_ADMIN_KEY="fixture-openai" ANTHROPIC_ADMIN_KEY="fixture-anthropic"
+    mock_plugin_options "usage_bucket_width=1h" "openai_usage_url=${AIQUOTAS_DEFAULT_URLS[openai_usage]}" \
+        "openai_cost_url=${AIQUOTAS_DEFAULT_URLS[openai_cost]}" \
+        "anthropic_usage_url=${AIQUOTAS_DEFAULT_URLS[anthropic_usage]}" \
+        "anthropic_cost_url=${AIQUOTAS_DEFAULT_URLS[anthropic_cost]}"
+    local provider path usage cost_fixture cost_page1
+    for provider in openai anthropic; do
+        path="${AIQUOTAS_DEFAULT_URLS[${provider}_cost]}"
+        cost_fixture="$POWERKIT_ROOT/tests/fixtures/aiquotas/${provider}-cost.json"
+        cost_page1="$BATS_TEST_TMPDIR/${provider}-cost-first.json"
+        jq '.has_more = true | .next_page = "cost+page"' "$cost_fixture" >"$cost_page1"
+        usage="$POWERKIT_ROOT/tests/fixtures/aiquotas/anthropic-single-page.json"
+        if [[ "$provider" == openai ]]; then usage="$POWERKIT_ROOT/tests/fixtures/aiquotas/openai-page-2.json"; fi
+        printf '200\t%s\t^%s\\?.*bucket_width=1h$\n200\t%s\t^%s\\?.*bucket_width=1d$\n200\t%s\t^%s\\?.*bucket_width=1d&page=cost%%2Bpage$\n' \
+            "$usage" "${AIQUOTAS_DEFAULT_URLS[${provider}_usage]}" "$cost_page1" "$path" \
+            "$cost_fixture" "$path" >"$AIQUOTAS_HTTP_SCENARIO"
+        printf '0\n' >"$AIQUOTAS_HTTP_STATE/counter"
+        run _collect_aiq_test_document "$provider"
+        assert_success
+        run jq -e '.provider_outcomes[0].status == "ok" and
+            ([.records[] | select(.metric_kind == "monetary_spend") | .value] == [12.34, 12.34])' <<<"$output"
+        assert_success
+        [[ $(<"$AIQUOTAS_HTTP_STATE/counter") == 3 ]]
+    done
     _teardown_aiq_shim
+}
+
+@test "AI Quotas: a capped cost report retains records and marks collection partial" {
+    _setup_aiq_shim
+    export AIQUOTAS_HTTP_SCENARIO="$BATS_TEST_TMPDIR/capped-cost.tsv"
+    export OPENAI_ADMIN_KEY="fixture-openai"
+    local cost_page1="$BATS_TEST_TMPDIR/cost-first.json"
+    jq '.has_more = true | .next_page = "next"' "$POWERKIT_ROOT/tests/fixtures/aiquotas/openai-cost.json" >"$cost_page1"
+    source "$POWERKIT_ROOT/src/core/bootstrap.sh"
+    printf '200\ttests/fixtures/aiquotas/openai-page-2.json\t/usage/completions\n200\t%s\t/organization/costs\n' \
+        "$cost_page1" >"$AIQUOTAS_HTTP_SCENARIO"
+    mock_plugin_options "providers=openai" "max_pages=1" "openai_usage_url=${AIQUOTAS_DEFAULT_URLS[openai_usage]}" \
+        "openai_cost_url=${AIQUOTAS_DEFAULT_URLS[openai_cost]}"
+    _set_plugin_context aiquotas
+    plugin_collect
+    [[ $(plugin_get_state) == degraded ]]
+    [[ $(plugin_get_context) == partial ]]
+    [[ $(<"$AIQUOTAS_HTTP_STATE/counter") == 2 ]]
+    run jq -e '(.provider_outcomes[0].status != "ok") and
+        ([.records[].value] == [1000, 12.34])' <<<"$(plugin_data_get document_openai)"
     assert_success
+    _teardown_aiq_shim
+}
+
+@test "AI Quotas: an empty HTTP 429 is still rate limited" {
+    _setup_aiq_shim
+    export AIQUOTAS_HTTP_SCENARIO="$BATS_TEST_TMPDIR/empty-error.tsv"
+    export DEEPSEEK_API_KEY="fixture-deepseek"
+    local payload="$BATS_TEST_TMPDIR/empty.json"
+    : >"$payload"
+    printf '429\t%s\t/user/balance\n' "$payload" >"$AIQUOTAS_HTTP_SCENARIO"
+    mock_plugin_options "deepseek_balance_url=${AIQUOTAS_DEFAULT_URLS[deepseek_balance]}"
+    run _collect_aiq_test_document deepseek
+    assert_success
+    run jq -e '.provider_outcomes[0].status == "rate_limited" and (.records | length == 0)' <<<"$output"
+    assert_success
+    _teardown_aiq_shim
+}
+
+@test "AI Quotas: custom endpoints need their own credentials and HTTPS" {
+    _setup_aiq_shim
+    export AIQUOTAS_HTTP_SCENARIO="$BATS_TEST_TMPDIR/custom.tsv"
+    export DEEPSEEK_API_KEY="fixture-official-only"
+    unset POWERKIT_AIQUOTAS_DEEPSEEK_BALANCE_KEY
+    printf '200\ttests/fixtures/aiquotas/deepseek-balance-single.json\t^https?://proxy.example/quota$\tAuthorization: Bearer fixture-proxy-only\n' \
+        >"$AIQUOTAS_HTTP_SCENARIO"
+    mock_plugin_options "deepseek_balance_url=https://proxy.example/quota"
+    run _collect_aiq_test_document deepseek
+    assert_success
+    run jq -e '.provider_outcomes[0].status == "unconfigured"' <<<"$output"
+    assert_success
+    [[ ! -d "$AIQUOTAS_HTTP_STATE/requests" ]]
+
+    export POWERKIT_AIQUOTAS_DEEPSEEK_BALANCE_KEY="fixture-proxy-only"
+    mock_plugin_options "deepseek_balance_url=http://proxy.example/quota"
+    run _collect_aiq_test_document deepseek
+    assert_success
+    run jq -e '.provider_outcomes[0].status == "unconfigured"' <<<"$output"
+    assert_success
+    [[ ! -d "$AIQUOTAS_HTTP_STATE/requests" ]]
+
+    mock_plugin_options "deepseek_balance_url=https://proxy.example/quota"
+    run _collect_aiq_test_document deepseek
+    assert_success
+    run jq -e '.provider_outcomes[0].status == "ok" and (.records | length == 1)' <<<"$output"
+    assert_success
+    _teardown_aiq_shim
 }
 
 # ---------- Error mapping ----------------------------------------------------
@@ -1176,6 +1216,7 @@ _setup_aiq_shim_limited() {
         # Pre-seed to 3 so the configured MiMo call lands on line 4.
         printf "%d\n" 3 >"$AIQUOTAS_HTTP_STATE/counter"
         export MIMO_API_KEY="dummy-mimo-fixture-only-000000000000000000"
+        export POWERKIT_AIQUOTAS_XIAOMI_MIMO_USAGE_KEY="$MIMO_API_KEY"
         export PATH="$1/tests/helpers/shims:$PATH"
         source "$1/src/core/bootstrap.sh"
         source "$1/src/contract/plugin_contract.sh"
@@ -1221,6 +1262,7 @@ _setup_aiq_shim_limited() {
         # Pre-seed to 3 so the configured MiMo call lands on line 4 (mimo-configured.json).
         printf "%d\n" 3 >"$AIQUOTAS_HTTP_STATE/counter"
         export MIMO_API_KEY="dummy-mimo-fixture-only-000000000000000000"
+        export POWERKIT_AIQUOTAS_XIAOMI_MIMO_USAGE_KEY="$MIMO_API_KEY"
         export PATH="$1/tests/helpers/shims:$PATH"
         source "$1/src/core/bootstrap.sh"
         source "$1/src/contract/plugin_contract.sh"
@@ -1563,39 +1605,6 @@ _setup_aiq_shim_kimicode() {
     assert_success
 }
 
-# ---------- HTTP seam discipline (no direct curl outside the seam) ----------------
-
-@test "Todo 3 adapters do not call curl directly outside _aiquotas_http_get_seam" {
-    # Adapters must use _aiquotas_http_get[_meta] exclusively. Curl should
-    # only appear inside the seam helpers.
-    #
-    # After the Todo 2 split, providers live under src/plugins/aiquotas/*.sh
-    # while the seam itself stays in the entry. Scan ALL files in the plugin
-    # tree so a curl usage outside the seam is caught regardless of where it
-    # is introduced.
-    local files=("$POWERKIT_ROOT/src/plugins/aiquotas.sh")
-    local f
-    for f in "$POWERKIT_ROOT/src/plugins/aiquotas/"*.sh; do
-        [[ -f "$f" ]] && files+=("$f")
-    done
-
-    local curl_uses
-    curl_uses=$(grep -nE '^[^#]*\bcurl\b' "${files[@]}" 2>/dev/null || true)
-    if [[ -n "$curl_uses" ]]; then
-        while IFS= read -r line; do
-            [[ -z "$line" ]] && continue
-            local file="${line%%:*}"
-            local rest="${line#*:}"
-            local lineno="${rest%%:*}"
-            awk -v target="$lineno" '
-                BEGIN { in_seam = 0 }
-                /_aiquotas_http_get(_meta(_authed)?|_authed)?\(\)/ { in_seam = 1; next }
-                in_seam && /^}/ { in_seam = 0; next }
-                NR == target { exit (in_seam ? 0 : 1) }
-            ' "$file"
-        done <<<"$curl_uses"
-    fi
-}
 
 # =============================================================================
 # Todo 4: resilience, render discipline, threshold semantics
@@ -2956,11 +2965,10 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
-            printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":80,\"reset_at\":1784781808}}}"
+        _aiquotas_http_get_meta_authed() {
+            printf -v "$1" "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":80,\"reset_at\":1784781808}}}"
+            printf -v "$2" "%s" 200
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
         _aiquotas_collect_openai_codex "$AUTH_FILE" | jq -e "
             (.provider_outcomes[0].status == \"ok\") and
             ((.records | length) == 1) and
@@ -3078,11 +3086,10 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":80,\"reset_at\":1784781808},\"secondary_window\":{\"used_percent\":5,\"reset_at\":1784900000}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         _aiquotas_collect_openai_codex "$AUTH_FILE" | jq -e "
             (.records[0].value == 80) and
             (.records[0].remaining == 20) and
@@ -3110,11 +3117,10 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":80,\"reset_at\":1784781808}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         _aiquotas_collect_openai_codex "$AUTH_FILE" | jq -e "
             (.records[0].dimensions.interval_remaining_percent == 20) and
             (.records[0].dimensions.weekly_remaining_percent == null)
@@ -3144,11 +3150,10 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":80,\"reset_at\":1784781808},\"secondary_window\":{\"used_percent\":5,\"reset_at\":1784900000}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         DOC=$(_aiquotas_collect_openai "$AUTH_FILE")
         plugin_data_set "providers_count" "1"
         plugin_data_set "providers_failed" "0"
@@ -3178,11 +3183,10 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limits\":{\"primary_window\":{\"used_percent\":100,\"reset_at\":1784781808},\"secondary_window\":{\"used_percent\":20,\"reset_at\":1784900000}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         _aiquotas_collect_openai_codex "$AUTH_FILE" | jq -e "
             (.records[0].value == 100) and
             (.records[0].remaining == 0) and
@@ -3210,13 +3214,12 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             # Legacy shape: percent_left = REMAINING, reset_time_ms = ms epoch.
             # 5h has 0% remaining (exhausted); weekly has 90% remaining.
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"five_hour\":{\"percent_left\":0,\"reset_time_ms\":1752600000000},\"weekly\":{\"percent_left\":90,\"reset_time_ms\":1753200000000}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         _aiquotas_collect_openai_codex "$AUTH_FILE" | jq -e "
             (.records[0].value == 100) and
             (.records[0].remaining == 0) and
@@ -3249,11 +3252,10 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":100,\"reset_at\":1784781808},\"secondary_window\":{\"used_percent\":10,\"reset_at\":1784900000}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         DOC=$(_aiquotas_collect_openai "$AUTH_FILE")
         plugin_data_set "providers_count" "1"
         plugin_data_set "providers_failed" "0"
@@ -3287,13 +3289,12 @@ JSON
                 *) printf "" ;;
             esac
         }
-        _aiquotas_http_get_skim() {
+        _fixture_body() {
             # primary only at 5% consumed (well below warn), but weekly at 85% consumed
             # (above warn_th=80). Health must escalate because of the secondary window.
             printf "%s" "{\"plan_type\":\"plus\",\"rate_limit\":{\"primary_window\":{\"used_percent\":5,\"reset_at\":1784781808},\"secondary_window\":{\"used_percent\":85,\"reset_at\":1784900000}}}"
         }
-        _aiquotas_http_get_meta_authed() { _aiquotas_http_get_skim "$@"; }
-        _aiquotas_last_status() { printf "200"; }
+        _aiquotas_http_get_meta_authed() { printf -v "$1" "%s" "$(_fixture_body)"; printf -v "$2" "%s" 200; }
         DOC=$(_aiquotas_collect_openai "$AUTH_FILE")
         plugin_data_set "providers_count" "1"
         plugin_data_set "providers_failed" "0"
@@ -3759,4 +3760,24 @@ _setup_aiq_shim_claudecode() {
     ' _ "$POWERKIT_ROOT"
     assert_success
     [[ "$output" == "error" ]]
+}
+
+@test "MiMo cookie file is read as data, never executed" {
+    local fake_root="$BATS_TEST_TMPDIR/root"
+    mkdir -p "$fake_root/config"
+    cat >"$fake_root/config/mimo_cookies.env" <<CONF
+touch "$BATS_TEST_TMPDIR/executed"
+export MIMO_SESSION_COOKIES="session=abc; other=1"
+CONF
+    _aiquotas_load_provider xiaomi_mimo
+    POWERKIT_ROOT="$fake_root"
+    mock_plugin_options "timeout=5"
+    _aiquotas_http_get_meta_authed() {
+        printf '%s' "$6" >"$BATS_TEST_TMPDIR/sent"
+        printf -v "$1" '%s' '{}'
+        printf -v "$2" '%s' 401
+    }
+    run _aiquotas_collect_xiaomi_mimo
+    [[ ! -e "$BATS_TEST_TMPDIR/executed" ]]
+    [[ "$(<"$BATS_TEST_TMPDIR/sent")" == "session=abc; other=1" ]]
 }

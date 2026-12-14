@@ -39,19 +39,7 @@ source_guard "aiquotas_zai" && return 0
 # non-zero only when jq cannot assemble the envelope at all.
 #
 _aiquotas_collect_zai() {
-    local key="${ZAI_API_KEY:-}"
-
-    if [[ -z "$key" ]]; then
-        jq -nc '
-            {schema_version:1, records:[],
-             provider_outcomes:[{provider:"zai",source:"official",
-                                 status:"unconfigured",
-                                 error:"ZAI_API_KEY not set"}]}
-        '
-        return 0
-    fi
-
-    local url timeout body status
+    local official_key="${ZAI_API_KEY:-}" key url timeout body status
     url=$(get_option "zai_quota_url")
     timeout=$(get_option "timeout")
     timeout="${timeout:-5}"
@@ -66,26 +54,34 @@ _aiquotas_collect_zai() {
         return 0
     fi
 
+    if ! _aiquotas_resolve_endpoint_auth key zai_quota "$url" "$official_key"; then
+        jq -nc '
+            {schema_version:1, records:[],
+             provider_outcomes:[{provider:"zai",source:"official",
+                                 status:"unconfigured",
+                                 error:"ZAI_API_KEY not set, or custom URL lacks https/POWERKIT_AIQUOTAS_ZAI_QUOTA_KEY"}]}
+        '
+        return 0
+    fi
+
     # The Z.ai monitor endpoints accept the raw API key (matching the web
     # console). Some keys require the Bearer form, so retry on a 401.
     # The credential travels via stdin so it never appears in argv.
-    body=$(_aiquotas_http_get_meta_authed \
+    _aiquotas_http_get_meta_authed body status \
         "$url" "$timeout" \
         "Authorization" "$key" \
         -H "Content-Type: application/json" \
-        -H "Accept-Language: en-US,en") || body=""
-    status=$(_aiquotas_last_status)
+        -H "Accept-Language: en-US,en" || status=000
 
     if [[ "$status" == "401" ]]; then
-        body=$(_aiquotas_http_get_meta_authed \
+        _aiquotas_http_get_meta_authed body status \
             "$url" "$timeout" \
             "Authorization" "Bearer $key" \
             -H "Content-Type: application/json" \
-            -H "Accept-Language: en-US,en") || body=""
-        status=$(_aiquotas_last_status)
+            -H "Accept-Language: en-US,en" || status=000
     fi
 
-    if [[ -z "$body" ]]; then
+    if [[ "$status" == "000" ]]; then
         jq -nc '
             {schema_version:1, records:[],
              provider_outcomes:[{provider:"zai",source:"official",

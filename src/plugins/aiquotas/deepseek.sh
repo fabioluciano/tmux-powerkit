@@ -32,19 +32,7 @@ source_guard "aiquotas_deepseek" && return 0
 # exits non-zero only when jq cannot assemble the envelope at all.
 #
 _aiquotas_collect_deepseek() {
-    local key="${DEEPSEEK_API_KEY:-}"
-
-    if [[ -z "$key" ]]; then
-        jq -nc '
-            {schema_version:1, records:[],
-             provider_outcomes:[{provider:"deepseek",source:"official",
-                                 status:"unconfigured",
-                                 error:"DEEPSEEK_API_KEY not set"}]}
-        '
-        return 0
-    fi
-
-    local url timeout body status
+    local official_key="${DEEPSEEK_API_KEY:-}" key url timeout body status
     url=$(get_option "deepseek_balance_url")
     timeout=$(get_option "timeout")
     timeout="${timeout:-5}"
@@ -59,10 +47,20 @@ _aiquotas_collect_deepseek() {
         return 0
     fi
 
-    body=$(_aiquotas_http_get_meta_authed \
+    if ! _aiquotas_resolve_endpoint_auth key deepseek_balance "$url" "$official_key"; then
+        jq -nc '
+            {schema_version:1, records:[],
+             provider_outcomes:[{provider:"deepseek",source:"official",
+                                 status:"unconfigured",
+                                 error:"DEEPSEEK_API_KEY not set, or custom URL lacks https/POWERKIT_AIQUOTAS_DEEPSEEK_BALANCE_KEY"}]}
+        '
+        return 0
+    fi
+
+    _aiquotas_http_get_meta_authed body status \
         "$url" "$timeout" \
         "Authorization" "Bearer $key" \
-        -H "Accept: application/json") || {
+        -H "Accept: application/json" || {
         jq -nc '
             {schema_version:1, records:[],
              provider_outcomes:[{provider:"deepseek",source:"official",
@@ -72,7 +70,6 @@ _aiquotas_collect_deepseek() {
         return 0
     }
 
-    status=$(_aiquotas_last_status)
     if [[ "$status" != 2* ]]; then
         local canonical_status canonical_error
         canonical_status=$(_aiquotas_http_status_to_canonical "$status")

@@ -36,19 +36,7 @@ source_guard "aiquotas_kimicode" && return 0
 # non-zero only when jq cannot assemble the envelope at all.
 #
 _aiquotas_collect_kimicode() {
-    local key="${KIMI_CODE_API_KEY:-}"
-
-    if [[ -z "$key" ]]; then
-        jq -nc '
-            {schema_version:1, records:[],
-             provider_outcomes:[{provider:"kimicode",source:"official",
-                                 status:"unconfigured",
-                                 error:"KIMI_CODE_API_KEY not set"}]}
-        '
-        return 0
-    fi
-
-    local url timeout body status
+    local official_key="${KIMI_CODE_API_KEY:-}" key url timeout body status
     url=$(get_option "kimicode_usage_url")
     timeout=$(get_option "timeout")
     timeout="${timeout:-5}"
@@ -63,15 +51,24 @@ _aiquotas_collect_kimicode() {
         return 0
     fi
 
+    if ! _aiquotas_resolve_endpoint_auth key kimicode_usage "$url" "$official_key"; then
+        jq -nc '
+            {schema_version:1, records:[],
+             provider_outcomes:[{provider:"kimicode",source:"official",
+                                 status:"unconfigured",
+                                 error:"KIMI_CODE_API_KEY not set, or custom URL lacks https/POWERKIT_AIQUOTAS_KIMICODE_USAGE_KEY"}]}
+        '
+        return 0
+    fi
+
     # Standard GET request. The credential travels via stdin so it never
     # appears in argv.
-    body=$(_aiquotas_http_get_meta_authed \
+    _aiquotas_http_get_meta_authed body status \
         "$url" "$timeout" \
         "Authorization" "Bearer $key" \
-        -H "Accept: application/json") || body=""
-    status=$(_aiquotas_last_status)
+        -H "Accept: application/json" || status=000
 
-    if [[ -z "$body" ]]; then
+    if [[ "$status" == "000" ]]; then
         jq -nc '
             {schema_version:1, records:[],
              provider_outcomes:[{provider:"kimicode",source:"official",

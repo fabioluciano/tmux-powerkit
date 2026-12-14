@@ -67,7 +67,7 @@ echo "authenticated response"')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        api_fetch_with_auth "http://test" "Bearer mytoken" 5
+        api_fetch_with_auth "https://test" "Bearer mytoken" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output "authenticated response"
@@ -131,7 +131,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        make_api_call "http://test" "github" "ghp_token" 5
+        make_api_call "https://test" "github" "ghp_token" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: header = \"Authorization: token ghp_token\""
@@ -155,7 +155,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        make_api_call "http://test" "bearer" "my_token" 5
+        make_api_call "https://test" "bearer" "my_token" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: header = \"Authorization: Bearer my_token\""
@@ -179,7 +179,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        make_api_call "http://test" "basic" "user:pass" 5
+        make_api_call "https://test" "basic" "user:pass" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: user = \"user:pass\""
@@ -203,7 +203,7 @@ done')
     run bash -c '
         PATH="'"$mock_dir"':$PATH"
         source "$1/src/core/bootstrap.sh"
-        make_api_call "http://test" "private-token" "glpat_token" 5
+        make_api_call "https://test" "private-token" "glpat_token" 5
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "cfg: header = \"PRIVATE-TOKEN: glpat_token\""

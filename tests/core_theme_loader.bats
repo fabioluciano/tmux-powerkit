@@ -10,6 +10,21 @@ load './helpers/test_helper.bash'
 
 setup() {
     setup_test_root
+    unset TMUX
+}
+
+write_custom_theme() {
+    cp "$POWERKIT_ROOT/src/themes/catppuccin/mocha.sh" "$1"
+    printf '\nTHEME_COLORS[statusbar-bg]="%s"\n' "$2" >> "$1"
+}
+
+print_theme() {
+    bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh" || exit
+        _TMUX_OPTIONS_CACHE[@powerkit_custom_theme_path]="$1"
+        load_theme custom local || exit
+        printf "%s %s\n" "$(get_current_theme)" "$(get_powerkit_color statusbar-bg)"
+    ' _ "$1"
 }
 
 # =============================================================================
@@ -139,16 +154,79 @@ setup() {
 }
 
 @test "load_theme nonexistent falls back to default" {
-    run bash -c '
-        source "$1/src/core/bootstrap.sh"
-        load_theme "nonexistent_theme_xyz" "blah" 2>/dev/null
-        echo "status=$?"
-        echo "theme=$_CURRENT_THEME"
-    ' _ "$POWERKIT_ROOT"
+    run print_theme "$BATS_TEST_TMPDIR/missing.sh"
     assert_success
-    assert_output --partial "theme=catppuccin"
+    assert_output "catppuccin/mocha #313244"
+
+    write_custom_theme "$BATS_TEST_TMPDIR/missing.sh" '#123456'
+    run print_theme "$BATS_TEST_TMPDIR/missing.sh"
+    assert_success
+    assert_output "custom/local #123456"
 }
 
+@test "load_theme follows a custom path change in the same shell" {
+    write_custom_theme "$BATS_TEST_TMPDIR/first.sh" '#123456'
+    write_custom_theme "$BATS_TEST_TMPDIR/second.sh" '#abcdef'
+    run bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh" || exit
+        _TMUX_OPTIONS_CACHE[@powerkit_custom_theme_path]="$1"
+        load_theme custom local || exit
+        _TMUX_OPTIONS_CACHE[@powerkit_custom_theme_path]="$2"
+        load_theme custom local || exit
+        get_powerkit_color statusbar-bg
+    ' _ "$BATS_TEST_TMPDIR/first.sh" "$BATS_TEST_TMPDIR/second.sh"
+    assert_success
+    assert_output '#abcdef'
+}
+
+@test "a fresh process ignores an invalid changed palette and caches the fallback identity" {
+    local path="$BATS_TEST_TMPDIR/custom.sh"
+    write_custom_theme "$path" '#123456'
+    run print_theme "$path"
+    assert_success
+    assert_output 'custom/local #123456'
+
+    write_custom_theme "$path" 'not-a-color'
+    run print_theme "$path"
+    assert_success
+    assert_output 'catppuccin/mocha #313244'
+
+    run bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh" || exit
+        load_powerkit_theme || exit
+        get_current_theme
+    '
+    assert_success
+    assert_output 'catppuccin/mocha'
+}
+
+@test "load_theme follows symlink target change in the same shell" {
+    write_custom_theme "$BATS_TEST_TMPDIR/target_a.sh" '#112233'
+    write_custom_theme "$BATS_TEST_TMPDIR/target_b.sh" '#445566'
+    local link="$BATS_TEST_TMPDIR/current.sh"
+    ln -sf "$BATS_TEST_TMPDIR/target_a.sh" "$link"
+
+    run bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh" || exit
+        _TMUX_OPTIONS_CACHE[@powerkit_custom_theme_path]="$1"
+        load_theme custom local || exit
+        ln -sf "$3" "$1" || exit
+        load_theme custom local || exit
+        get_powerkit_color statusbar-bg
+    ' _ "$link" "$BATS_TEST_TMPDIR/target_a.sh" "$BATS_TEST_TMPDIR/target_b.sh"
+    assert_success
+    assert_output '#445566'
+}
+
+@test "load_theme rejects palette missing a required key and falls back" {
+    local path="$BATS_TEST_TMPDIR/missing_key.sh"
+    write_custom_theme "$path" '#123456'
+    printf "\nunset 'THEME_COLORS[message-fg]'\n" >> "$path"
+
+    run print_theme "$path"
+    assert_success
+    assert_output 'catppuccin/mocha #313244'
+}
 # =============================================================================
 # is_theme_loaded
 # =============================================================================
@@ -212,15 +290,24 @@ setup() {
 # reload_theme
 # =============================================================================
 
-@test "reload_theme works without error after loading theme" {
+@test "reload_theme sources an unchanged file and refreshes the persisted palette" {
+    local path="$BATS_TEST_TMPDIR/custom.sh"
+    write_custom_theme "$path" '#123456'
+    printf '\nTHEME_COLORS[statusbar-bg]="${TEST_THEME_BG:-#123456}"\n' >> "$path"
     run bash -c '
-        source "$1/src/core/bootstrap.sh"
-        load_theme "catppuccin" "mocha" 2>/dev/null
-        reload_theme 2>/dev/null
-        echo "status=$?"
-    ' _ "$POWERKIT_ROOT"
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh" || exit
+        _TMUX_OPTIONS_CACHE[@powerkit_custom_theme_path]="$1"
+        load_theme custom local || exit
+        TEST_THEME_BG="#abcdef"
+        reload_theme || exit
+        get_powerkit_color statusbar-bg
+    ' _ "$path"
     assert_success
-    assert_output "status=0"
+    assert_output '#abcdef'
+
+    run print_theme "$path"
+    assert_success
+    assert_output 'custom/local #abcdef'
 }
 
 # =============================================================================

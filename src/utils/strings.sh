@@ -250,3 +250,21 @@ format_timer() {
     local secs=$((seconds % 60))
     printf '%02d:%02d' "$minutes" "$secs"
 }
+
+# Percent-encode a string for one URL query value or path segment (RFC 3986).
+# Bytes come from od: bash string indexing is locale-dependent (macOS keeps
+# UTF-8 even under LC_ALL=C), which would drop the tail of multibyte chars.
+# Usage: url_encode "São Paulo, BR"   # S%C3%A3o%20Paulo%2C%20BR
+url_encode() {
+    local out="" hex
+    for hex in $(printf '%s' "$1" | od -An -v -tx1); do
+        case "$hex" in
+        3[0-9] | 4[1-9a-f] | 5[0-9a] | 6[1-9a-f] | 7[0-9a] | 2d | 2e | 5f | 7e)
+            printf -v hex "\\x$hex"
+            out+="$hex"
+            ;;
+        *) out+="%${hex^^}" ;;
+        esac
+    done
+    printf '%s' "$out"
+}

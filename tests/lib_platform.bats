@@ -221,3 +221,31 @@ _cycle_from() {
     assert_line --index 1 --partial "AppleInterfaceStyleSwitchesAutomatically -bool true"
     assert_line --index 2 "dispatch 1"
 }
+
+@test "failed system appearance change does not publish a tmux update" {
+    run bash -c '
+        source "$1/src/utils/platform.sh"
+        is_macos() { return 0; }
+        get_macos_appearance_mode() { printf auto; }
+        defaults() { return 1; }
+        osascript() { return 1; }
+        macos_dispatch_appearance() { printf published; }
+        macos_cycle_appearance
+    ' _ "$POWERKIT_ROOT"
+    assert_failure
+    refute_output --partial published
+}
+
+@test "run_with_timeout stops a slow command without timeout(1) and keeps exit codes" {
+    run bash -c '
+        source "$1"
+        has_cmd() { return 1; }  # force the pure-bash watchdog (stock macOS)
+        start=$SECONDS
+        out=$(run_with_timeout 1 sleep 10); rc=$?
+        printf "slow=%s elapsed_ok=%s\n" "$rc" "$(( SECONDS - start < 4 ))"
+        printf "fast=%s\n" "$(run_with_timeout 3 printf ok)"
+        run_with_timeout 3 false; printf "false=%s\n" "$?"
+    ' _ "$POWERKIT_ROOT/src/utils/platform.sh"
+    assert_success
+    assert_output $'slow=124 elapsed_ok=1\nfast=ok\nfalse=1'
+}
