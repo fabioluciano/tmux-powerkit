@@ -2,6 +2,12 @@
 
 All notable changes to tmux-powerkit will be documented in this file.
 
+## [7.7.3](https://github.com/fabioluciano/tmux-powerkit/compare/v7.7.2...v7.7.3) (2026-12-14)
+
+### Bug Fixes
+
+* harden credentials, caching and plugin reliability ([#277](https://github.com/fabioluciano/tmux-powerkit/issues/277)) ([5270b77](https://github.com/fabioluciano/tmux-powerkit/commit/5270b7716afd86fe8900138b7bf261ccf41832af))
+
 ## [7.7.2](https://github.com/fabioluciano/tmux-powerkit/compare/v7.7.1...v7.7.2) (2026-11-09)
 
 ### Bug Fixes
