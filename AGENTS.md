@@ -186,7 +186,6 @@ The bootstrap system loads modules in strict dependency order:
 ```bash
 powerkit_bootstrap()          # Full bootstrap with theme and keybindings
 powerkit_bootstrap_minimal()  # Core + utils only (no plugins)
-powerkit_run()                # Bootstrap + run full lifecycle
 ```
 
 ## Plugin Contract
@@ -370,8 +369,9 @@ The lifecycle implements a stale-while-revalidate pattern for plugin data:
 | Cache State | Age | Behavior | Visual |
 |-------------|-----|----------|--------|
 | **FRESH** | ≤ TTL | Return cached data immediately | Normal colors |
-| **STALE** | TTL < age ≤ TTL×3 | Return cached + background refresh | `-darker` variant |
+| **STALE** | TTL < age ≤ TTL×3 | Return cached + background refresh | Normal colors |
 | **VERY OLD** | > TTL×3 | Synchronous (blocking) refresh | Normal after refresh |
+| **REFRESH FAILED** | ≤ 24h | Previous cache, retried on the TTL schedule | `-darker` variant |
 
 **Configuration** (in `tmux.conf`):
 
@@ -677,8 +677,8 @@ rm -f ~/.cache/tmux-powerkit/data/binary_decision_*
 # Clear tracking files
 rm -f ~/.cache/tmux-powerkit/runtime/missing_binaries ~/.cache/tmux-powerkit/runtime/binary_pending_all
 
-# Remove binaries to force re-download
-rm -f ~/.config/tmux/plugins/tmux-powerkit/bin/powerkit-{gpu,temperature,microphone,nowplaying,brightness}
+# Remove downloaded binaries to force re-download
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}"/tmux-powerkit/bin/powerkit-{gpu,temperature,microphone,nowplaying,brightness}
 
 # Reload tmux
 tmux source ~/.tmux.conf
@@ -922,7 +922,7 @@ Themes declare base colors only. Variants are auto-generated.
 ### Required Theme Colors
 
 ```bash
-declare -A THEME_COLORS=(
+declare -gA THEME_COLORS=(
     # Status bar
     [statusbar-bg]="#1a1b26"
     [statusbar-fg]="#c0caf5"
@@ -943,6 +943,7 @@ declare -A THEME_COLORS=(
 
     # Health states (base colors - variants auto-generated)
     [ok-base]="#9ece6a"
+    [good-base]="#9ece6a"
     [info-base]="#7dcfff"
     [warning-base]="#e0af68"
     [error-base]="#f7768e"

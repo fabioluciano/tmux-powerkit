@@ -93,9 +93,9 @@ plugin_get_context() {
     local num_level="${level%%[^0-9]*}"
     num_level="${num_level:-50}"
 
-    if (( num_level <= 30 )); then
+    if ((num_level <= 30)); then
         printf 'low'
-    elif (( num_level <= 70 )); then
+    elif ((num_level <= 70)); then
         printf 'medium'
     else
         printf 'high'
@@ -107,9 +107,9 @@ plugin_get_icon() {
     local num_level="${level%%[^0-9]*}"
     num_level="${num_level:-50}"
 
-    if (( num_level <= 30 )); then
+    if ((num_level <= 30)); then
         get_option "icon_low"
-    elif (( num_level <= 70 )); then
+    elif ((num_level <= 70)); then
         get_option "icon_medium"
     else
         get_option "icon"
@@ -166,11 +166,11 @@ _get_brightness_macos() {
     # Output format: <display_id>:<type>:<brightness>
     # type: builtin or external
     # brightness: 0-100 or -1 if not available
-    local helper="${POWERKIT_ROOT}/bin/powerkit-brightness"
-    if [[ -x "$helper" ]]; then
+    local helper
+    if helper=$(binary_get_path "powerkit-brightness"); then
         local helper_output
         helper_output=$("$helper" 2>/dev/null)
-        
+
         if [[ -n "$helper_output" ]]; then
             local result_parts=()
             local display_id display_type brightness
@@ -178,29 +178,29 @@ _get_brightness_macos() {
             while IFS=: read -r display_id display_type brightness; do
                 # Skip displays without brightness control
                 [[ "$brightness" == "-1" ]] && continue
-                
+
                 # Filter based on display option
                 case "$display_opt" in
-                    builtin|built-in)
-                        [[ "$display_type" == "builtin" ]] && result_parts+=("$brightness")
-                        ;;
-                    external)
-                        [[ "$display_type" == "external" ]] && result_parts+=("$brightness")
-                        ;;
-                    all)
-                        result_parts+=("$brightness")
-                        ;;
-                    [0-9]*)
-                        # Direct display ID
-                        [[ "$display_id" == "$display_opt" ]] && result_parts+=("$brightness")
-                        ;;
-                    *)
-                        # Default: builtin
-                        [[ "$display_type" == "builtin" ]] && result_parts+=("$brightness")
-                        ;;
+                builtin | built-in)
+                    [[ "$display_type" == "builtin" ]] && result_parts+=("$brightness")
+                    ;;
+                external)
+                    [[ "$display_type" == "external" ]] && result_parts+=("$brightness")
+                    ;;
+                all)
+                    result_parts+=("$brightness")
+                    ;;
+                [0-9]*)
+                    # Direct display ID
+                    [[ "$display_id" == "$display_opt" ]] && result_parts+=("$brightness")
+                    ;;
+                *)
+                    # Default: builtin
+                    [[ "$display_type" == "builtin" ]] && result_parts+=("$brightness")
+                    ;;
                 esac
-            done <<< "$helper_output"
-            
+            done <<<"$helper_output"
+
             if [[ ${#result_parts[@]} -gt 0 ]]; then
                 if [[ ${#result_parts[@]} -eq 1 ]]; then
                     printf '%s' "${result_parts[0]}"
@@ -251,14 +251,18 @@ _get_brightness_linux() {
     if has_cmd light; then
         local val
         val=$(light -G 2>/dev/null)
-        [[ -n "$val" ]] && { printf '%.0f' "$val"; return 0; }
+        [[ -n "$val" ]] && {
+            printf '%.0f' "$val"; return 0
+        }
     fi
 
     # Method 4: xbacklight
     if has_cmd xbacklight; then
         local val
         val=$(xbacklight -get 2>/dev/null)
-        [[ -n "$val" ]] && { printf '%.0f' "$val"; return 0; }
+        [[ -n "$val" ]] && {
+            printf '%.0f' "$val"; return 0
+        }
     fi
 
     return 1

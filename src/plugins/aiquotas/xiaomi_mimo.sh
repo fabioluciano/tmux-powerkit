@@ -51,8 +51,14 @@ _aiquotas_collect_xiaomi_mimo() {
     if [[ -z "$cookies" && -z "$key" ]]; then
         local config_file="${POWERKIT_ROOT}/config/mimo_cookies.env"
         if [[ -f "$config_file" ]]; then
-            source "$config_file"
-            cookies="${MIMO_SESSION_COOKIES:-}"
+            # Read the value only; never execute the file.
+            local line
+            while IFS= read -r line || [[ -n "$line" ]]; do
+                line="${line#export }"
+                [[ "$line" == MIMO_SESSION_COOKIES=* ]] || continue
+                cookies="${line#MIMO_SESSION_COOKIES=}"
+                [[ "$cookies" == \"*\" || "$cookies" == \'*\' ]] && cookies="${cookies:1:-1}"
+            done <"$config_file"
             # Export for child processes
             [[ -n "$cookies" ]] && export MIMO_SESSION_COOKIES="$cookies"
         fi
@@ -65,6 +71,17 @@ _aiquotas_collect_xiaomi_mimo() {
              provider_outcomes:[{provider:"xiaomi_mimo",source:"configured",
                                  status:"unsupported",
                                  error:"no credentials configured (set MIMO_SESSION_COOKIES or MIMO_API_KEY)"}]}
+        '
+        return 0
+    fi
+
+    # Cookies and keys are only ever sent over https.
+    if [[ "$url" != https://* ]]; then
+        jq -nc '
+            {schema_version:1, records:[],
+             provider_outcomes:[{provider:"xiaomi_mimo",source:"configured",
+                                 status:"unconfigured",
+                                 error:"xiaomi_mimo_usage_url must use https"}]}
         '
         return 0
     fi
@@ -86,12 +103,12 @@ _aiquotas_collect_xiaomi_mimo() {
     fi
 
     if [[ -n "$auth_header_name" ]]; then
-        body=$(_aiquotas_http_get_meta_authed \
+        _aiquotas_http_get_meta_authed body status \
             "$url" "$timeout" \
             "$auth_header_name" "$auth_header_value" \
             -H "Accept: application/json" \
             -H "Content-Type: application/json" \
-            -H "x-timeZone: $(date +%Z 2>/dev/null || echo "UTC")") || {
+            -H "x-timeZone: $(date +%Z 2>/dev/null || echo "UTC")" || {
             jq -nc '
                 {schema_version:1, records:[],
                  provider_outcomes:[{provider:"xiaomi_mimo",source:"configured",
@@ -110,7 +127,6 @@ _aiquotas_collect_xiaomi_mimo() {
         return 0
     fi
 
-    status=$(_aiquotas_last_status)
     if [[ "$status" != 2* ]]; then
         local canonical_status canonical_error
         canonical_status=$(_aiquotas_http_status_to_canonical "$status")

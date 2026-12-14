@@ -37,8 +37,8 @@ plugin_check_dependencies() {
 
 plugin_declare_options() {
     # Backend selection
-    declare_option "backend"  "enum"   "auto" "Single package manager (legacy): auto, brew, zb, yay, apt, dnf, yum, pacman, nix, mise, flatpak, zypper, emerge, apk, pkg, snap, pamac, port"
-    declare_option "backends" "string" ""     "Comma-separated backends to aggregate (e.g. 'brew,zb'). Overrides 'backend' option."
+    declare_option "backend" "enum" "auto" "Single package manager (legacy): auto, brew, zb, yay, apt, dnf, yum, pacman, nix, mise, flatpak, zypper, emerge, apk, pkg, snap, pamac, port"
+    declare_option "backends" "string" "" "Comma-separated backends to aggregate (e.g. 'brew,zb'). Overrides 'backend' option."
     declare_option "brew_options" "string" "" "Additional options for brew outdated (e.g., '--greedy' for all casks)"
 
     # Display options
@@ -136,21 +136,27 @@ _invalidate_backend_cache() {
         local brew_prefix
         brew_prefix="$(command brew --prefix 2>/dev/null)"
         for dir in "$brew_prefix/var/homebrew/linked" \
-                   "$brew_prefix/var/homebrew/locks" \
-                   "$brew_prefix/Cellar"; do
-            [[ -d "$dir" ]] && { log_file="$dir"; break; }
+            "$brew_prefix/var/homebrew/locks" \
+            "$brew_prefix/Cellar"; do
+            [[ -d "$dir" ]] && {
+                log_file="$dir"; break
+            }
         done
         ;;
     zb)
         for dir in "/opt/zerobrew/var/homebrew/linked" \
-                   "/opt/zerobrew/Cellar" \
-                   "/opt/zerobrew"; do
-            [[ -d "$dir" ]] && { log_file="$dir"; break; }
+            "/opt/zerobrew/Cellar" \
+            "/opt/zerobrew"; do
+            [[ -d "$dir" ]] && {
+                log_file="$dir"; break
+            }
         done
         ;;
     port)
         for dir in "/opt/local/var/db/port" "/opt/local"; do
-            [[ -d "$dir" ]] && { log_file="$dir"; break; }
+            [[ -d "$dir" ]] && {
+                log_file="$dir"; break
+            }
         done
         ;;
     esac
@@ -191,7 +197,7 @@ _invalidate_if_upgraded() {
 # Cache Keys (per-backend)
 # =============================================================================
 
-_pkg_cache_key()          { printf 'packages_updates_%s' "$1"; }
+_pkg_cache_key() { printf 'packages_updates_%s' "$1"; }
 _pkg_security_cache_key() { printf 'packages_security_updates_%s' "$1"; }
 
 # =============================================================================
@@ -201,14 +207,16 @@ _pkg_security_cache_key() { printf 'packages_security_updates_%s' "$1"; }
 _DETECTED_BACKENDS=""
 
 _detect_backends() {
-    [[ -n "$_DETECTED_BACKENDS" ]] && { printf '%s' "$_DETECTED_BACKENDS"; return; }
+    [[ -n "$_DETECTED_BACKENDS" ]] && {
+        printf '%s' "$_DETECTED_BACKENDS"; return
+    }
 
     # Mode 1 — explicit list: @powerkit_packages_backends "brew,zb"
     local configured
     configured=$(get_option "backends")
     if [[ -n "$configured" ]]; then
         local active=()
-        IFS=',' read -ra requested <<< "$configured"
+        IFS=',' read -ra requested <<<"$configured"
         local b
         for b in "${requested[@]}"; do
             b="$(trim "$b")"
@@ -234,7 +242,7 @@ _detect_backends() {
     local detected=()
     local pm
     for pm in brew zb port yay pacman pamac dnf apt yum \
-              nix-env mise flatpak zypper emerge apk pkg snap; do
+        nix-env mise flatpak zypper emerge apk pkg snap; do
         has_cmd "$pm" && detected+=("$pm")
     done
     _DETECTED_BACKENDS="${detected[*]}"
@@ -245,160 +253,103 @@ _detect_backends() {
 # Package Manager Implementations
 # =============================================================================
 
-# Timeout wrapper for package manager calls (prevents hanging)
-_timeout_pkg() {
-    local timeout=30
-    if has_cmd "timeout"; then
-        timeout "$timeout" "$@"
-    elif has_cmd "gtimeout"; then
-        gtimeout "$timeout" "$@"
-    else
-        "$@" # no timeout available
-    fi
+
+_count_pkg_lines() {
+    local pattern="${1:-.}" count
+    count=$(grep -c "$pattern") || true
+    [[ "$count" =~ ^[0-9]+$ ]] || count=0
+    printf '%s' "$count"
 }
 
 _count_updates_brew() {
-    local brew_opts outdated count
+    local brew_opts
     brew_opts=$(get_option "brew_options")
 
     local brew_args=("outdated")
     if [[ -n "$brew_opts" ]]; then
-        IFS=',' read -ra opts <<< "$brew_opts"
+        IFS=',' read -ra opts <<<"$brew_opts"
         local opt
         for opt in "${opts[@]}"; do
             brew_args+=("$(trim "$opt")")
         done
     fi
 
-    outdated=$(HOMEBREW_NO_AUTO_UPDATE=1 _timeout_pkg command brew "${brew_args[@]}" 2>/dev/null || echo '')
-    if [[ -z "$outdated" ]]; then
-        count=0
-    else
-        count=$(printf '%s' "$outdated" | grep -c .)
-    fi
-    printf '%s' "$count"
+    HOMEBREW_NO_AUTO_UPDATE=1 run_with_timeout 30 brew "${brew_args[@]}" 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_zb() {
-    local outdated count
-    outdated=$(_timeout_pkg command zb outdated 2>/dev/null || echo '')
-    if [[ -z "$outdated" ]]; then
-        count=0
-    else
-        count=$(printf '%s' "$outdated" | grep -c .)
-    fi
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 zb outdated 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_yay() {
-    local outdated count
-    outdated=$(_timeout_pkg command yay -Qu 2>/dev/null || echo "")
-    if [[ -z "$outdated" ]]; then
-        count=0
-    else
-        count=$(printf '%s' "$outdated" | wc -l | tr -d ' ')
-    fi
-    printf '%s' "$count"
+    run_with_timeout 30 yay -Qu 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_apt() {
-    local count
-    count=$(_timeout_pkg command apt list --upgradable 2>/dev/null | grep -c '/.*upgradable' || echo 0)
-    printf '%s' "$count"
+    run_with_timeout 30 apt list --upgradable 2>/dev/null | _count_pkg_lines '/.*upgradable'
 }
 
 _count_updates_dnf() {
-    local count
-    count=$(_timeout_pkg command dnf check-update -q 2>/dev/null | grep -c '^[^[:space:]]' || echo 0)
-    printf '%s' "$count"
+    run_with_timeout 30 dnf check-update -q 2>/dev/null | _count_pkg_lines '^[^[:space:]]'
 }
 
 _count_updates_yum() {
-    local count
-    count=$(_timeout_pkg command yum check-update -q 2>/dev/null | grep -c '^[^[:space:]]' || echo 0)
-    printf '%s' "$count"
+    run_with_timeout 30 yum check-update -q 2>/dev/null | _count_pkg_lines '^[^[:space:]]'
 }
 
 _count_updates_pacman() {
-    _timeout_pkg command pacman -Qu 2>/dev/null | wc -l | tr -d ' '
+    run_with_timeout 30 pacman -Qu 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_nix-env() {
     # nix-env -qc: '<' = newer version available, '=' = up to date, '>' = newer than channel
-    local count
-    count=$(_timeout_pkg command nix-env -qc 2>/dev/null | grep -c ' < ' || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 nix-env -qc 2>/dev/null | _count_pkg_lines ' < '
 }
 
 _count_updates_mise() {
-    local count
-    count=$(_timeout_pkg command mise outdated 2>/dev/null | grep -c . || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 mise outdated 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_flatpak() {
-    local count
-    count=$(_timeout_pkg command flatpak remote-ls --updates 2>/dev/null | grep -c . || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 flatpak remote-ls --updates 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_zypper() {
     # zypper lu: update lines start with 'v' (version) or 'i' (install candidate)
-    local count
-    count=$(_timeout_pkg command zypper --non-interactive lu 2>/dev/null \
-        | grep -c '^v\|^i' || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 zypper --non-interactive lu 2>/dev/null | _count_pkg_lines '^v\|^i'
 }
 
 _count_updates_emerge() {
-    local count
     if has_cmd "eix"; then
         # eix is much faster than emerge -p
-        count=$(_timeout_pkg command eix -u --only-names 2>/dev/null | grep -c . || echo 0)
+        run_with_timeout 30 eix -u --only-names 2>/dev/null | _count_pkg_lines
     else
         # Fallback: emerge -puDN can be slow (30-60s); the 1h TTL cache mitigates this
-        count=$(_timeout_pkg command emerge -puDN --quiet @world 2>/dev/null \
-            | grep -c '^\[ebuild' || echo 0)
+        run_with_timeout 30 emerge -puDN --quiet @world 2>/dev/null | _count_pkg_lines '^\[ebuild'
     fi
-    printf '%s' "${count:-0}"
 }
 
 _count_updates_apk() {
-    local count
-    count=$(_timeout_pkg command apk list -u 2>/dev/null | grep -c . || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 apk list -u 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_pkg() {
     # FreeBSD: pkg version -l '<' lists packages with an older installed version
-    local count
-    count=$(_timeout_pkg command pkg version -l '<' 2>/dev/null | grep -c . || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 pkg version -l '<' 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_snap() {
     # snap refresh --list: first line is a header; skip it
-    local outdated count
-    outdated=$(_timeout_pkg command snap refresh --list 2>/dev/null | tail -n +2 || echo '')
-    if [[ -z "$outdated" ]]; then
-        count=0
-    else
-        count=$(printf '%s' "$outdated" | grep -c .)
-    fi
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 snap refresh --list 2>/dev/null | tail -n +2 | _count_pkg_lines
 }
 
 _count_updates_pamac() {
-    local count
-    count=$(_timeout_pkg command pamac checkupdates --quiet 2>/dev/null | grep -c . || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 pamac checkupdates --quiet 2>/dev/null | _count_pkg_lines
 }
 
 _count_updates_port() {
     # MacPorts: port outdated lists outdated ports, one per line
-    local count
-    count=$(_timeout_pkg command port outdated 2>/dev/null | grep -c . || echo 0)
-    printf '%s' "${count:-0}"
+    run_with_timeout 30 port outdated 2>/dev/null | _count_pkg_lines
 }
 
 _count_security_updates() {
@@ -406,10 +357,10 @@ _count_security_updates() {
 
     case "$backend" in
     apt)
-        _timeout_pkg command apt-get -s upgrade 2>/dev/null | awk '/^Inst .*security/ { count++ } END { print count + 0 }'
+        run_with_timeout 30 apt-get -s upgrade 2>/dev/null | awk '/^Inst .*security/ { count++ } END { print count + 0 }'
         ;;
     dnf | yum)
-        _timeout_pkg command "$backend" check-update --security -q 2>/dev/null | grep -c '^[^[:space:]]' || true
+        run_with_timeout 30 "$backend" check-update --security -q 2>/dev/null | _count_pkg_lines '^[^[:space:]]'
         ;;
     *)
         return 1
@@ -438,7 +389,7 @@ plugin_collect() {
 
     local total=0
     local -a backends
-    read -ra backends <<< "$backends_str"
+    read -ra backends <<<"$backends_str"
 
     for backend in "${backends[@]}"; do
         local cache_key count cached
@@ -452,35 +403,36 @@ plugin_collect() {
             # nix-env has a hyphen, so we cannot use a simple function name dispatch —
             # we handle it explicitly in the case statement.
             case "$backend" in
-            brew)    count=$(_count_updates_brew) ;;
-            zb)      count=$(_count_updates_zb) ;;
-            yay)     count=$(_count_updates_yay) ;;
-            apt)     count=$(_count_updates_apt) ;;
-            dnf)     count=$(_count_updates_dnf) ;;
-            yum)     count=$(_count_updates_yum) ;;
-            pacman)  count=$(_count_updates_pacman) ;;
+            brew) count=$(_count_updates_brew) ;;
+            zb) count=$(_count_updates_zb) ;;
+            yay) count=$(_count_updates_yay) ;;
+            apt) count=$(_count_updates_apt) ;;
+            dnf) count=$(_count_updates_dnf) ;;
+            yum) count=$(_count_updates_yum) ;;
+            pacman) count=$(_count_updates_pacman) ;;
             nix-env) count=$(_count_updates_nix-env) ;;
-            mise)    count=$(_count_updates_mise) ;;
+            mise) count=$(_count_updates_mise) ;;
             flatpak) count=$(_count_updates_flatpak) ;;
-            zypper)  count=$(_count_updates_zypper) ;;
-            emerge)  count=$(_count_updates_emerge) ;;
-            apk)     count=$(_count_updates_apk) ;;
-            pkg)     count=$(_count_updates_pkg) ;;
-            snap)    count=$(_count_updates_snap) ;;
-            pamac)   count=$(_count_updates_pamac) ;;
-            port)    count=$(_count_updates_port) ;;
-            *)       count=0 ;;
+            zypper) count=$(_count_updates_zypper) ;;
+            emerge) count=$(_count_updates_emerge) ;;
+            apk) count=$(_count_updates_apk) ;;
+            pkg) count=$(_count_updates_pkg) ;;
+            snap) count=$(_count_updates_snap) ;;
+            pamac) count=$(_count_updates_pamac) ;;
+            port) count=$(_count_updates_port) ;;
+            *) count=0 ;;
             esac
 
-            count="${count:-0}"
+            [[ "$count" =~ ^[0-9]+$ ]] || count=0
             cache_set "$cache_key" "$count"
         fi
 
-        (( total += count ))
+        [[ "$count" =~ ^[0-9]+$ ]] || count=0
+        ((total += count))
     done
 
     plugin_data_set "update_count" "$total"
-    plugin_data_set "backends"     "$backends_str"
+    plugin_data_set "backends" "$backends_str"
 
     [[ "$display" == "total" ]] && return 0
 
@@ -497,9 +449,11 @@ plugin_collect() {
             if ! sec_count=$(_count_security_updates "$backend"); then
                 sec_count="0"
             fi
-            cache_set "$sec_key" "${sec_count:-0}"
+            [[ "$sec_count" =~ ^[0-9]+$ ]] || sec_count=0
+            cache_set "$sec_key" "$sec_count"
         fi
-        (( sec_total += ${sec_count:-0} ))
+        [[ "$sec_count" =~ ^[0-9]+$ ]] || sec_count=0
+        ((sec_total += sec_count))
     done
     plugin_data_set "security_update_count" "$sec_total"
 }

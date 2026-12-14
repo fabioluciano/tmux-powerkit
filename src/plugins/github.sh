@@ -96,7 +96,7 @@ _verify_token() {
 _is_authenticated() {
     # Priority 1: Check gh CLI authentication (most reliable)
     if has_cmd "gh"; then
-        gh auth status &>/dev/null && return 0
+        run_with_timeout 10 gh auth status &>/dev/null && return 0
     fi
 
     # Priority 2: Verify token via API call
@@ -286,22 +286,22 @@ _fetch_via_gh_cli() {
     local issues=0 prs=0
 
     # Check if gh has a default repo set, if not use search API
-    if ! gh repo set-default --view &>/dev/null; then
+    if ! run_with_timeout 10 gh repo set-default --view &>/dev/null; then
         # Use gh search for user's issues/PRs across all repos
         if [[ "$show_issues" == "true" ]]; then
-            issues=$(gh search issues --assignee "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
+            issues=$(run_with_timeout 10 gh search issues --assignee "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
         fi
 
         if [[ "$show_prs" == "true" ]]; then
-            prs=$(gh search prs --author "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
+            prs=$(run_with_timeout 10 gh search prs --author "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
         fi
     else
         if [[ "$show_issues" == "true" ]]; then
-            issues=$(gh issue list --assignee "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
+            issues=$(run_with_timeout 10 gh issue list --assignee "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
         fi
 
         if [[ "$show_prs" == "true" ]]; then
-            prs=$(gh pr list --author "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
+            prs=$(run_with_timeout 10 gh pr list --author "@me" --state open --json number 2>/dev/null | grep -c '"number"' || true)
         fi
     fi
 

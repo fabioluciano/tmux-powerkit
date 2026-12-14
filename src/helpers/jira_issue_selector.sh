@@ -66,12 +66,14 @@ COLOR_BOLD="${POWERKIT_ANSI_BOLD}"
 # appears in process argv.
 jira_api_call() {
     local endpoint="$1"
+    shift
     local url="${_url}/rest/api/3/${endpoint}"
 
-    # Build the Authorization line as a curl config body, then pipe it
-    # through stdin. The base64 blob lives only in the pipeline.
-    printf 'header = "Content-Type: application/json"\nheader = "Accept: application/json"\n' |
-        safe_curl_with_auth "$_email:$_token" "$url" 10
+    safe_curl_with_auth "$_email:$_token" "$url" 10 \
+        --config - \
+        -H "Content-Type: application/json" \
+        -H "Accept: application/json" \
+        "$@"
 }
 
 # Build JQL query for fetching issues
@@ -91,12 +93,6 @@ build_jql() {
     jql+=" ORDER BY status ASC, priority DESC, updated DESC"
 
     printf '%s' "$jql"
-}
-
-# URL encode string
-url_encode() {
-    local string="$1"
-    printf '%s' "$string" | sed "s/ /%20/g; s/=/%3D/g; s/\"/%22/g; s/'/%27/g; s/(/%28/g; s/)/%29/g; s/,/%2C/g"
 }
 
 # Get status color based on status category
@@ -130,19 +126,26 @@ is_flagged_by_status() {
 fetch_issues() {
     local jql
     jql=$(build_jql)
-    local encoded_jql
-    encoded_jql=$(url_encode "$jql")
 
     local all_issues=""
     local next_token=""
-
-    while true; do
-        local url="search/jql?jql=${encoded_jql}&maxResults=50&fields=key,summary,status,priority,flagged"
-        [[ -n "$next_token" ]] && url+="&nextPageToken=${next_token}"
+    local page_count=0
+    local max_pages=20
+    local completed=false
+    local -A seen_tokens=()
+    while ((page_count < max_pages)); do
+        ((++page_count))
+        local curl_args=(
+            --get
+            --data-urlencode "jql=${jql}"
+            --data-urlencode "maxResults=50"
+            --data-urlencode "fields=key,summary,status,priority,flagged"
+        )
+        [[ -n "$next_token" ]] && curl_args+=(--data-urlencode "nextPageToken=$next_token")
 
         local response
-        response=$(jira_api_call "$url")
-        [[ -z "$response" ]] && break
+        response=$(jira_api_call "search/jql" "${curl_args[@]}")
+        [[ -z "$response" ]] && return 1
 
         # Check for errors - jq -e returns non-zero if expression is false/null
         # We check if errorMessages key exists and has content
@@ -153,20 +156,33 @@ fetch_issues() {
             return 1
         fi
 
+        if ! jq -e '(.issues | type) == "array" and (.isLast | type) == "boolean"' &>/dev/null <<<"$response"; then
+            return 1
+        fi
+
         # Accumulate issues - use subshell to isolate jq errors
         local batch
         batch=$(echo "$response" | jq -r '.issues[]? | @json' 2>/dev/null) || batch=""
         [[ -n "$batch" ]] && all_issues+="$batch"$'\n'
 
-        # Check if this is the last page
+        # Check if this is the last page (avoid jq `//` since false is falsy)
         local is_last
-        is_last=$(echo "$response" | jq -r '.isLast // true' 2>/dev/null) || is_last="true"
-        [[ "$is_last" == "true" ]] && break
+        is_last=$(jq -r 'if .isLast == true then "true" elif .isLast == false then "false" else "" end' 2>/dev/null <<<"$response") || is_last=""
+        if [[ "$is_last" == "true" ]]; then
+            completed=true
+            break
+        elif [[ "$is_last" != "false" ]]; then
+            return 1
+        fi
 
         # Get next page token
-        next_token=$(echo "$response" | jq -r '.nextPageToken // empty' 2>/dev/null) || next_token=""
-        [[ -z "$next_token" ]] && break
+        next_token=$(jq -r 'if (.nextPageToken | type) == "string" and (.nextPageToken | length) > 0 then .nextPageToken else "" end' 2>/dev/null <<<"$response") || next_token=""
+        [[ -z "$next_token" ]] && return 1
+        [[ -n "${seen_tokens[$next_token]+x}" ]] && return 1
+        seen_tokens["$next_token"]=1
     done
+
+    [[ "$completed" == true ]] || return 1
 
     printf '%s' "$all_issues"
 }
@@ -354,11 +370,12 @@ Required: @powerkit_plugin_jira_domain, @powerkit_plugin_jira_email, @powerkit_p
         issues="$cached_issues"
     else
         # fetch_issues returns non-zero on API errors - capture and handle
-        if issues=$(fetch_issues); then
-            # Save to cache only on successful fetch
-            if [[ -n "$issues" ]]; then
-                cache_set "$SELECTOR_CACHE_KEY" "$issues"
-            fi
+        if ! issues=$(fetch_issues); then
+            show_error_and_wait "Error: Failed to fetch Jira issues."
+        fi
+        # Save to cache only on successful fetch
+        if [[ -n "$issues" ]]; then
+            cache_set "$SELECTOR_CACHE_KEY" "$issues"
         fi
     fi
 

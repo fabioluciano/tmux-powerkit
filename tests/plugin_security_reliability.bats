@@ -480,6 +480,82 @@ EOF
     assert_failure
 }
 
+@test "jira: follows nextPageToken when isLast is false and fails if pagination truncates" {
+    local count_file="$BATS_TEST_TMPDIR/jira_calls"
+    printf '0\n' >"$count_file"
+    cat >"$mock_dir/curl" <<EOF
+#!/usr/bin/env bash
+n=\$((\$(cat "$count_file") + 1))
+printf '%s\n' "\$n" >"$count_file"
+if ((n == 1)); then
+    printf '{"isLast":false,"nextPageToken":"tok2","issues":[{"fields":{"status":{"name":"In Progress","statusCategory":{"name":"In Progress"}},"customfield_10177":null,"customfield_10178":null}}]}'
+elif ((n == 2)); then
+    printf '{"isLast":true,"issues":[{"fields":{"status":{"name":"To Do","statusCategory":{"name":"To Do"}},"customfield_10177":null,"customfield_10178":null}}]}'
+elif ((n == 3)); then
+    printf '{"isLast":false,"issues":[]}'
+fi
+EOF
+    chmod +x "$mock_dir/curl"
+
+    run bash -c '
+        POWERKIT_ROOT="$1"; export POWERKIT_ROOT
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/jira.sh"
+        get_option() {
+            case "$1" in
+                domain) printf "example.atlassian.net" ;;
+                email) printf "u@e.com" ;;
+                token) printf "t" ;;
+                jql) printf "project = X" ;;
+                *) printf "" ;;
+            esac
+        }
+        _set_plugin_context jira
+        plugin_collect || exit 1
+        printf "ok=%s,%s\n" "$(plugin_data_get in_progress)" "$(plugin_data_get todo)"
+        plugin_collect && echo "unexpected" || echo "truncated"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_line --index 0 'ok=1,1'
+    assert_line --index 1 'truncated'
+}
+
+@test "jira_issue_selector: follows nextPageToken and surfaces fetch failure" {
+    local count_file="$BATS_TEST_TMPDIR/jira_sel_calls"
+    printf '0\n' >"$count_file"
+    cat >"$mock_dir/curl" <<EOF
+#!/usr/bin/env bash
+n=\$((\$(cat "$count_file") + 1))
+printf '%s\n' "\$n" >"$count_file"
+if ((n == 1)); then
+    printf '{"isLast":false,"nextPageToken":"p2","issues":[{"key":"PK-1"}]}'
+elif ((n == 2)); then
+    printf '{"isLast":true,"issues":[{"key":"PK-2"}]}'
+else
+    printf '{"isLast":false,"issues":[]}'
+fi
+EOF
+    chmod +x "$mock_dir/curl"
+
+    run bash -c '
+        POWERKIT_ROOT="$1"; export POWERKIT_ROOT
+        source "$1/src/helpers/jira_issue_selector.sh" --metadata >/dev/null
+        _domain="example.atlassian.net"
+        _email="u@e.com"
+        _token="t"
+        _url="https://${_domain}"
+        _project="PK"
+        ui_get_backend() { printf "fzf"; }
+        show_error_and_wait() { printf "ERR:%s\n" "$1"; exit 1; }
+        res=$(fetch_issues) || exit 1
+        printf "%s\n" "$res" | jq -r ".key" | paste -sd "," -
+        main
+    ' _ "$POWERKIT_ROOT"
+    assert_failure
+    assert_line --index 0 'PK-1,PK-2'
+    assert_line --index 1 'ERR:Error: Failed to fetch Jira issues.'
+}
+
 # =============================================================================
 # weather — _release_rate_limit decrements counter on failure
 # =============================================================================
@@ -592,24 +668,6 @@ EOF
     assert_output --partial "rate_limited"
     assert_output --partial "server_error"
     assert_output --partial "transport_error"
-}
-
-# =============================================================================
-# binary_manager — trap + atomic install
-# =============================================================================
-
-@test "binary_manager: binary_download trap removes temp on failure (no -I flag)" {
-    # We don't run the full installer (it would contact GitHub). We
-    # only verify that the function's body contains the trap that
-    # guarantees cleanup, and that the structure has a staged install
-    # before the final mv -f.
-    run bash -c '
-        grep -E "trap .* RETURN" "$1/src/core/binary_manager.sh" | head -2
-        grep -E "staged_file" "$1/src/core/binary_manager.sh" | head -3
-    ' _ "$POWERKIT_ROOT"
-    assert_success
-    assert_output --partial "RETURN"
-    assert_output --partial "staged_file"
 }
 
 # =============================================================================

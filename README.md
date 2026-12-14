@@ -37,7 +37,7 @@ Choose from **48 carefully crafted themes** with **75 variants** including Catpp
 
 ### ⚡ **Blazingly Fast**
 
-Smart **multi-layer caching**, **Stale-While-Revalidate (SWR) lazy loading**, and optimized background rendering ensure minimal overhead even with dozens of plugins active. Returns stale data immediately while refreshing in background - never blocks on slow API calls or external commands.
+Smart **multi-layer caching**, **Stale-While-Revalidate (SWR) lazy loading**, and optimized background rendering ensure minimal overhead even with dozens of plugins active. Cached data is returned immediately while it refreshes in the background; only a plugin with no usable cache is collected synchronously, bounded by its timeout.
 
 </td>
 <td width="50%">
@@ -196,7 +196,7 @@ Stay connected and informed:
 | `wifi`         | WiFi SSID + signal strength  | Signal quality indicators                       |
 | `vpn`          | VPN connection status        | Detects active VPN tunnels                      |
 | `ping`         | Network latency              | Configurable host, threshold alerts             |
-| `external_ip`  | Public IP address            | Cached with configurable TTL                    |
+| `externalip`   | Public IP address            | Cached with configurable TTL                    |
 | `ssh`          | SSH session indicator        | Shows when connected via SSH                    |
 | `weather`      | Weather from wttr.in         | Location-based, customizable format             |
 | `connectivity` | Internet connectivity status | Online/offline indicator, configurable endpoint |
@@ -214,7 +214,7 @@ Control your media experience:
 | `microphone`   | Microphone mute status     | macOS (osascript)                      |
 | `bluetooth`    | Bluetooth status + devices | macOS (blueutil), Linux (bluetoothctl) |
 
-### 💻 Development (13 plugins)
+### 💻 Development (14 plugins)
 
 Supercharge your development workflow:
 
@@ -233,6 +233,7 @@ Supercharge your development workflow:
 | `chezmoi`     | chezmoi dotfile status      | Pending dotfile changes                          |
 | `packages`    | Pending system updates      | brew, apt, yum, pacman support                   |
 | `docker`      | Docker or Podman containers | Running, stopped, and unhealthy container counts |
+| `aiquotas`    | AI provider quotas          | Usage, balances, and rate limits per provider    |
 
 ### ⏰ Productivity (6 plugins)
 
@@ -411,7 +412,6 @@ set -g @powerkit_plugin_battery_show_only_on_threshold "false"
 ```bash
 set -g @powerkit_plugin_cpu_warning_threshold "70"
 set -g @powerkit_plugin_cpu_critical_threshold "90"
-set -g @powerkit_plugin_cpu_show_cores "false"
 set -g @powerkit_plugin_cpu_icon ""
 ```
 
@@ -420,18 +420,17 @@ set -g @powerkit_plugin_cpu_icon ""
 ```bash
 set -g @powerkit_plugin_git_icon "" # Default git icon
 set -g @powerkit_plugin_git_icon_modified "" # Icon used when repository has modifications
-set -g @powerkit_plugin_git_show_branch "true"
-set -g @powerkit_plugin_git_show_files "true"
-set -g @powerkit_plugin_git_max_length "30"
+set -g @powerkit_plugin_git_branch_max_length "15"
+set -g @powerkit_plugin_git_show_status_breakdown "false"
 ```
 
 ### Network Speed
 
 ```bash
 set -g @powerkit_plugin_netspeed_interface "auto"  # or eth0, wlan0, etc.
-set -g @powerkit_plugin_netspeed_icon_up "󰕒"
-set -g @powerkit_plugin_netspeed_icon_down "󰇚"
-set -g @powerkit_plugin_netspeed_format "both"  # up, down, both
+set -g @powerkit_plugin_netspeed_icon_upload "󰕒"
+set -g @powerkit_plugin_netspeed_icon_download "󰇚"
+set -g @powerkit_plugin_netspeed_display "both"  # upload, download, both
 ```
 
 ### DateTime Formats
@@ -454,8 +453,8 @@ PowerKit includes powerful interactive helpers with keybindings:
 
 ```bash
 # Built-in keybindings (all customizable)
-set -g @powerkit_options_key "C-e"          # View all options
-set -g @powerkit_keybindings_key "C-y"      # View keybindings
+set -g @powerkit_show_options_key "C-e"      # View all options
+set -g @powerkit_show_keybindings_key "C-y"  # View keybindings
 set -g @powerkit_theme_selector_key "C-r"   # Theme selector
 set -g @powerkit_cache_clear_key "C-d"      # Clear cache
 
@@ -463,7 +462,7 @@ set -g @powerkit_cache_clear_key "C-d"      # Clear cache
 set -g @powerkit_plugin_bitwarden_keybinding_unlock "C-b u"
 set -g @powerkit_plugin_bitwarden_keybinding_lock "C-b l"
 set -g @powerkit_plugin_pomodoro_keybinding_start "C-p s"
-set -g @powerkit_plugin_pomodoro_keybinding_pause "C-p p"
+set -g @powerkit_plugin_pomodoro_keybinding_stop "C-p p"
 ```
 
 ### Interactive Helpers
@@ -566,7 +565,7 @@ set -g @powerkit_stale_multiplier "3"
 - Stale data (within TTL × multiplier): Returns stale data immediately, refreshes in background
 - Too old data (beyond TTL × multiplier): Blocks and refreshes synchronously
 
-This ensures your status bar never hangs waiting for slow API calls or network requests.
+Only the "too old" case blocks the status bar; each network call stays bounded by its plugin timeout.
 
 ### Plugin Groups
 
@@ -654,7 +653,7 @@ Themes are simple color definitions:
 
 ```bash
 #!/usr/bin/env bash
-declare -A THEME_COLORS=(
+declare -gA THEME_COLORS=(
     # Status bar
     [statusbar-bg]="#1a1b26"
     [statusbar-fg]="#c0caf5"
@@ -662,18 +661,32 @@ declare -A THEME_COLORS=(
     # Session
     [session-bg]="#7aa2f7"
     [session-fg]="#1a1b26"
+    [session-prefix-bg]="#e0af68"
+    [session-copy-bg]="#bb9af7"
 
     # Windows (variants auto-generated)
     [window-active-base]="#7aa2f7"
     [window-inactive-base]="#3b4261"
 
+    # Pane borders
+    [pane-border-active]="#7aa2f7"
+    [pane-border-inactive]="#3b4261"
+
     # Health states (variants auto-generated)
     [ok-base]="#9ece6a"
+    [good-base]="#9ece6a"
     [info-base]="#7dcfff"
     [warning-base]="#e0af68"
     [error-base]="#f7768e"
+    [disabled-base]="#565f89"
+
+    # Messages
+    [message-bg]="#1a1b26"
+    [message-fg]="#c0caf5"
 )
 ```
+
+All 18 keys are required: a theme that misses one, or uses a value other than `#RRGGBB`, is rejected and the default theme is loaded instead.
 
 The system automatically generates **6 color variants** (light/lighter/lightest/dark/darker/darkest) for each base color!
 
@@ -712,7 +725,7 @@ Use this file as a reference or copy the options you need to your `~/.tmux.conf`
 ## 🚦 Requirements
 
 - **tmux** 3.0 or higher
-- **Bash** 5.0 or higher (5.1+ recommended for optimal performance)
+- **Bash** 5.2 or higher, available on the tmux server's `PATH`
 - **TPM** (Tmux Plugin Manager)
 - **Nerd Font** (recommended for icons)
 
@@ -749,7 +762,7 @@ set -g @powerkit_separator_style "rounded"
 ```bash
 set -g @powerkit_plugins "git,github,kubernetes,terraform,cpu,memory,datetime"
 set -g @powerkit_theme "dracula"
-set -g @powerkit_plugin_git_show_files "true"
+set -g @powerkit_plugin_git_show_status_breakdown "true"
 set -g @powerkit_plugin_kubernetes_show_namespace "true"
 ```
 
@@ -759,8 +772,7 @@ set -g @powerkit_plugin_kubernetes_show_namespace "true"
 set -g @powerkit_plugins "cpu,memory,disk,loadavg,temperature,fan,netspeed,datetime"
 set -g @powerkit_theme "gruvbox"
 set -g @powerkit_theme_variant "dark"
-set -g @powerkit_plugin_cpu_show_cores "true"
-set -g @powerkit_plugin_netspeed_format "both"
+set -g @powerkit_plugin_netspeed_display "both"
 ```
 
 ### Productivity Setup

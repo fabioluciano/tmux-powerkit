@@ -27,7 +27,7 @@ get_os() {
     if [[ -z "$_CACHED_OS" ]]; then
         local os_raw
         os_raw=$(uname -s)
-        _CACHED_OS="${os_raw,,}"  # Bash 4.0+ lowercase
+        _CACHED_OS="${os_raw,,}" # Bash 4.0+ lowercase
     fi
     printf '%s' "$_CACHED_OS"
 }
@@ -82,7 +82,7 @@ get_distro() {
     elif command -v lsb_release &>/dev/null; then
         local distro_raw
         distro_raw=$(lsb_release -is 2>/dev/null)
-        _CACHED_DISTRO="${distro_raw,,}"  # Bash 4.0+ lowercase
+        _CACHED_DISTRO="${distro_raw,,}" # Bash 4.0+ lowercase
     # Fallback to checking specific files
     elif [[ -f /etc/debian_version ]]; then
         _CACHED_DISTRO="debian"
@@ -124,6 +124,34 @@ is_arch_based() {
 # Usage: has_cmd "git" && echo "git available"
 has_cmd() {
     command -v "$1" &>/dev/null
+}
+
+# Run a command with a time limit. Exit 124 when it is killed, like timeout(1).
+# Falls back to a pure-bash watchdog because macOS ships no timeout command.
+# Usage: run_with_timeout <seconds> <command> [args...]
+run_with_timeout() {
+    local secs="$1"
+    shift
+    if has_cmd timeout; then
+        timeout "$secs" "$@"
+        return
+    fi
+    if has_cmd gtimeout; then
+        gtimeout "$secs" "$@"
+        return
+    fi
+    local pid watcher rc
+    "$@" &
+    pid=$!
+    # The watchdog must not hold stdout open, or $(...) callers would wait for it.
+    (sleep "$secs" && kill -TERM "$pid") >/dev/null 2>&1 &
+    watcher=$!
+    wait "$pid"
+    rc=$?
+    kill "$watcher" 2>/dev/null
+    wait "$watcher" 2>/dev/null
+    ((rc == 143)) && rc=124
+    return "$rc"
 }
 
 # Get path to a command or empty string
@@ -271,7 +299,7 @@ get_macos_appearance() {
     local now=$EPOCHSECONDS
     local cache_age=$((now - _CACHED_MAC_APPEARANCE_TIME))
 
-    if [[ -n "$_CACHED_MAC_APPEARANCE" ]] && (( cache_age < 5 )); then
+    if [[ -n "$_CACHED_MAC_APPEARANCE" ]] && ((cache_age < 5)); then
         printf '%s' "$_CACHED_MAC_APPEARANCE"
         return
     fi
@@ -303,13 +331,15 @@ get_macos_appearance() {
 # Returns: "auto" | "dark" | "light"
 # Note: Returns "light" on non-macOS systems
 get_macos_appearance_mode() {
-    is_macos || { printf 'light'; return; }
+    is_macos || {
+        printf 'light'; return
+    }
 
     # Return cached value if recent (cache for 5 seconds)
     local now=$EPOCHSECONDS
     local cache_age=$((now - _CACHED_MAC_APPEARANCE_MODE_TIME))
 
-    if [[ -n "$_CACHED_MAC_APPEARANCE_MODE" ]] && (( cache_age < 5 )); then
+    if [[ -n "$_CACHED_MAC_APPEARANCE_MODE" ]] && ((cache_age < 5)); then
         printf '%s' "$_CACHED_MAC_APPEARANCE_MODE"
         return
     fi
@@ -330,27 +360,15 @@ get_macos_appearance_mode() {
     printf '%s' "$_CACHED_MAC_APPEARANCE_MODE"
 }
 
-# Dispatch an appearance change to tmux and all zsh processes
-# Usage: macos_dispatch_appearance "1"|"0"
-# Sets @dark_appearance tmux option and sends SIGUSR1 to all zsh panes.
+# Publish the current macOS appearance to tmux.
 macos_dispatch_appearance() {
-    local dark_val="$1"
-
-    tmux set-option -gq @dark_appearance "$dark_val" 2>/dev/null || true
-
-    local pid comm
-    while IFS= read -r pid; do
-        [[ "$pid" =~ ^[0-9]+$ ]] || continue
-        comm=$(ps -p "$pid" -o comm= 2>/dev/null) || continue
-        [[ "$comm" == *zsh ]] || continue
-        kill -USR1 "$pid" 2>/dev/null || true
-    done < <(tmux list-panes -a -F '#{pane_pid}' 2>/dev/null)
+    tmux set-option -gq @dark_appearance "$1" 2>/dev/null || true
 }
 
 # Toggle macOS appearance: auto → the opposite of what auto shows now;
 # dark or light → back to auto. Every click changes what is on screen.
 # Usage: macos_cycle_appearance
-# Applies the next mode via osascript/defaults and dispatches to all processes.
+# Publishes the next mode to tmux only after the system change succeeds.
 # Returns 1 on non-macOS.
 macos_cycle_appearance() {
     is_macos || return 1
@@ -359,37 +377,37 @@ macos_cycle_appearance() {
     current=$(get_macos_appearance_mode)
 
     case "$current" in
-        auto)
-            dark_style=$(defaults read -g AppleInterfaceStyle 2>/dev/null) || dark_style=""
-            [[ "$dark_style" == "Dark" ]] && next="light" || next="dark"
-            ;;
-        *) next="auto" ;;
+    auto)
+        dark_style=$(defaults read -g AppleInterfaceStyle 2>/dev/null) || dark_style=""
+        [[ "$dark_style" == "Dark" ]] && next="light" || next="dark"
+        ;;
+    *) next="auto" ;;
     esac
 
     case "$next" in
-        dark)
-            defaults delete -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true
-            osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null
-            dark_val=1
-            ;;
-        light)
-            defaults delete -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true
-            osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null
-            dark_val=0
-            ;;
-        auto)
-            # Writing the auto key alone doesn't make macOS re-apply its
-            # schedule, so the forced appearance would stay on screen. Restore
-            # what auto showed when the toggle left it (the opposite of the
-            # forced mode), then hand control back to macOS.
-            [[ "$current" == "dark" ]] && dark_val=0 || dark_val=1
-            if [[ $dark_val -eq 1 ]]; then
-                osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null
-            else
-                osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null
-            fi
-            defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool true 2>/dev/null
-            ;;
+    dark)
+        defaults delete -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true
+        osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null || return 1
+        dark_val=1
+        ;;
+    light)
+        defaults delete -g AppleInterfaceStyleSwitchesAutomatically 2>/dev/null || true
+        osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null || return 1
+        dark_val=0
+        ;;
+    auto)
+        # Writing the auto key alone doesn't make macOS re-apply its
+        # schedule, so the forced appearance would stay on screen. Restore
+        # what auto showed when the toggle left it (the opposite of the
+        # forced mode), then hand control back to macOS.
+        [[ "$current" == "dark" ]] && dark_val=0 || dark_val=1
+        if [[ $dark_val -eq 1 ]]; then
+            osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to true' 2>/dev/null || return 1
+        else
+            osascript -e 'tell application "System Events" to tell appearance preferences to set dark mode to false' 2>/dev/null || return 1
+        fi
+        defaults write -g AppleInterfaceStyleSwitchesAutomatically -bool true 2>/dev/null || return 1
+        ;;
     esac
 
     macos_dispatch_appearance "$dark_val"
@@ -472,48 +490,48 @@ get_os_icon() {
     os=$(get_os)
 
     case "$os" in
-        darwin)
-            # macOS - Apple icon
-            printf '%s' $'\uf302'
-            ;;
-        linux)
-            distro=$(get_distro)
-            case "$distro" in
-                ubuntu)         printf '%s' $'\uf31b' ;;
-                debian)         printf '%s' $'\uf306' ;;
-                fedora)         printf '%s' $'\uf30a' ;;
-                arch|archarm)   printf '%s' $'\uf303' ;;
-                manjaro)        printf '%s' $'\uf312' ;;
-                centos)         printf '%s' $'\uf304' ;;
-                rhel|redhat)    printf '%s' $'\uf304' ;;
-                opensuse*)      printf '%s' $'\uf314' ;;
-                alpine)         printf '%s' $'\uf300' ;;
-                gentoo)         printf '%s' $'\uf30d' ;;
-                linuxmint|mint) printf '%s' $'\uf30e' ;;
-                elementary)     printf '%s' $'\uf309' ;;
-                pop|pop_os)     printf '%s' $'\uf32a' ;;
-                kali)           printf '%s' $'\uf327' ;;
-                void)           printf '%s' $'\uf32e' ;;
-                nixos|nix)      printf '%s' $'\uf313' ;;
-                raspbian)       printf '%s' $'\uf315' ;;
-                rocky)          printf '%s' $'\uf32b' ;;
-                alma|almalinux) printf '%s' $'\uf31d' ;;
-                endeavouros)    printf '%s' $'\uf322' ;;
-                garuda)         printf '%s' $'\uf337' ;;
-                artix)          printf '%s' $'\uf31f' ;;
-                *)              printf '%s' $'\uf31a' ;;  # Generic Linux
-            esac
-            ;;
-        freebsd)
-            printf '%s' $'\uf30c'
-            ;;
-        openbsd|netbsd)
-            printf '%s' $'\uf328'
-            ;;
-        *)
-            # Unknown - use generic terminal icon
-            printf '%s' $'\uf11c'
-            ;;
+    darwin)
+        # macOS - Apple icon
+        printf '%s' $'\uf302'
+        ;;
+    linux)
+        distro=$(get_distro)
+        case "$distro" in
+        ubuntu) printf '%s' $'\uf31b' ;;
+        debian) printf '%s' $'\uf306' ;;
+        fedora) printf '%s' $'\uf30a' ;;
+        arch | archarm) printf '%s' $'\uf303' ;;
+        manjaro) printf '%s' $'\uf312' ;;
+        centos) printf '%s' $'\uf304' ;;
+        rhel | redhat) printf '%s' $'\uf304' ;;
+        opensuse*) printf '%s' $'\uf314' ;;
+        alpine) printf '%s' $'\uf300' ;;
+        gentoo) printf '%s' $'\uf30d' ;;
+        linuxmint | mint) printf '%s' $'\uf30e' ;;
+        elementary) printf '%s' $'\uf309' ;;
+        pop | pop_os) printf '%s' $'\uf32a' ;;
+        kali) printf '%s' $'\uf327' ;;
+        void) printf '%s' $'\uf32e' ;;
+        nixos | nix) printf '%s' $'\uf313' ;;
+        raspbian) printf '%s' $'\uf315' ;;
+        rocky) printf '%s' $'\uf32b' ;;
+        alma | almalinux) printf '%s' $'\uf31d' ;;
+        endeavouros) printf '%s' $'\uf322' ;;
+        garuda) printf '%s' $'\uf337' ;;
+        artix) printf '%s' $'\uf31f' ;;
+        *) printf '%s' $'\uf31a' ;; # Generic Linux
+        esac
+        ;;
+    freebsd)
+        printf '%s' $'\uf30c'
+        ;;
+    openbsd | netbsd)
+        printf '%s' $'\uf328'
+        ;;
+    *)
+        # Unknown - use generic terminal icon
+        printf '%s' $'\uf11c'
+        ;;
     esac
 }
 
@@ -529,7 +547,7 @@ declare -g _CACHED_POWER_TIME=0
 # Usage: is_on_battery && echo "battery" || echo "ac"
 is_on_battery() {
     local now="${EPOCHSECONDS:-$(date +%s)}"
-    if (( now - _CACHED_POWER_TIME < 15 )) && [[ -n "$_CACHED_POWER_STATE" ]]; then
+    if ((now - _CACHED_POWER_TIME < 15)) && [[ -n "$_CACHED_POWER_STATE" ]]; then
         [[ "$_CACHED_POWER_STATE" == "battery" ]]
         return
     fi
@@ -554,7 +572,7 @@ is_on_battery() {
                 fi
             fi
         done
-        if (( ac_online == 0 )); then
+        if ((ac_online == 0)); then
             local bat
             for bat in /sys/class/power_supply/BAT*; do
                 if [[ -f "$bat/status" && "$(<"$bat/status")" == "Discharging" ]]; then
@@ -575,4 +593,3 @@ is_battery_saver_active() {
     mode=$(get_tmux_option "@powerkit_battery_saver" "${POWERKIT_DEFAULT_BATTERY_SAVER:-auto}" 2>/dev/null || echo "auto")
     [[ "$mode" == "on" ]] || { [[ "$mode" == "auto" ]] && is_on_battery; }
 }
-

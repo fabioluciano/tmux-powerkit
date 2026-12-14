@@ -214,62 +214,6 @@ build_segment() {
 }
 
 # =============================================================================
-# Plugin Segment Building (for status-right)
-# =============================================================================
-
-# Build a segment for a plugin using lifecycle output
-# NOTE: Plugins use LEFT separators (◀) because they're in status-right
-# Structure: [sep_start]◀[icon_section] [sep_mid]◀[content_section]
-# - sep_start: fg=icon_bg, bg=prev_bg (arrow points left, fg is where arrow points)
-# - sep_mid: fg=content_bg, bg=icon_bg (transitions from icon to content)
-# Both icon and content are dynamic via #() for real-time updates
-# Usage: build_plugin_segment "plugin_name" "prev_bg" "next_bg"
-build_plugin_segment() {
-    local plugin="$1"
-    local prev_bg="${2:-default}"
-    local next_bg="${3:-default}"
-
-    # Get plugin output from lifecycle
-    local state health context
-    state=$(get_plugin_output "$plugin" "state")
-    health=$(get_plugin_output "$plugin" "health")
-    context=$(get_plugin_output "$plugin" "context")
-
-    # Check visibility
-    if ! is_plugin_visible "$plugin"; then
-        return
-    fi
-
-    # Resolve colors based on state/health/context
-    local content_bg content_fg icon_bg icon_fg
-    read -r content_bg content_fg icon_bg icon_fg <<<"$(resolve_plugin_colors_full "$state" "$health" "$context")"
-
-    # Get LEFT separator (◀) - plugins in status-right use left-pointing arrows
-    local sep_left="${_SEP_CACHE_LEFT}"
-
-    # Script paths for dynamic content
-    local icon_runner="${POWERKIT_ROOT}/bin/powerkit-icon"
-    local plugin_runner="${POWERKIT_ROOT}/bin/powerkit-plugin"
-
-    # Build the segment using LEFT separators (pointing left ◀)
-    local format=""
-
-    # Opening separator: transitions from prev_bg INTO icon_bg
-    format+="#[fg=${icon_bg},bg=${prev_bg}]${sep_left}#[none]"
-
-    # Icon section - dynamic via #()
-    format+="#[fg=${icon_fg},bg=${icon_bg},bold]#(${icon_runner} ${plugin}) "
-
-    # Internal separator between icon and content
-    format+="#[fg=${content_bg},bg=${icon_bg}]${sep_left}#[none]"
-
-    # Content section - dynamic via #()
-    format+="#[fg=${content_fg},bg=${content_bg},bold] #(${plugin_runner} ${plugin}) "
-
-    printf '%s' "$format"
-}
-
-# =============================================================================
 # Simplified Segment Building
 # =============================================================================
 
@@ -724,9 +668,11 @@ _resolve_plugin_colors() {
 # Returns: complete formatted string for status bar
 render_plugins() {
     local side="${1:-right}"
+    local pane_id="${2:-}"
 
     # Source lifecycle for data collection
     . "${POWERKIT_ROOT}/src/core/lifecycle.sh"
+    _CURRENT_PANE_ID="$pane_id"
 
     # Pre-populate separator cache (avoids subshell loss in loops)
     separator_ensure_cache
@@ -801,7 +747,9 @@ render_plugins() {
             plugin_data=$(collect_external_plugin_render_data "$ext_id" "$plugin_name") || continue
             [[ -z "$plugin_data" ]] && continue
         else
-            # Regular plugin - collect via lifecycle
+            # Regular plugin - collect via lifecycle. Resolve the pane directory
+            # here, in the parent shell, so every collecting subshell reuses it.
+            [[ -n "${_PLUGINS_WITH_CONTEXT_CHECK[$plugin_name]+x}" ]] && resolve_context_pane_path
             plugin_data=$(collect_plugin_render_data "$plugin_name") || continue
             [[ -z "$plugin_data" ]] && continue
             [[ "$plugin_data" == "HIDDEN" ]] && continue

@@ -15,17 +15,12 @@ source_guard "lifecycle" && return 0
 . "${POWERKIT_ROOT}/src/core/cache.sh"
 
 # =============================================================================
-# Plugin Registry
+# Plugin Context
 # =============================================================================
 
-# Registered plugins
-declare -gA _PLUGINS=()
-
-# Plugin states
-declare -gA _PLUGIN_STATES=()
-
-# External plugin counter (for unique ID generation without subshells)
-declare -g _EXTERNAL_PLUGIN_COUNTER=0
+# Pane the current render is for, and each pane's directory once resolved
+declare -g _CURRENT_PANE_ID=""
+declare -gA _CONTEXT_PANE_PATHS=()
 
 # Plugins that implement plugin_should_be_active() for pane/dynamic context checks
 declare -gA _PLUGINS_WITH_CONTEXT_CHECK=([git]=1 [terraform]=1)
@@ -83,442 +78,11 @@ _get_plugin_cache_ttl() {
     # Battery saver multiplier
     if is_battery_saver_active; then
         # Double TTL when on battery (minimum 10s)
-        (( ttl = ttl * 2 ))
-        (( ttl < 10 )) && ttl=10
+        ((ttl = ttl * 2))
+        ((ttl < 10)) && ttl=10
     fi
 
     printf '%s' "$ttl"
-}
-
-# =============================================================================
-# Plugin Discovery
-# =============================================================================
-
-# Discover plugins from @powerkit_plugins option
-# Usage: discover_plugins
-discover_plugins() {
-    local plugins_str
-    plugins_str=$(get_tmux_option "@powerkit_plugins" "${POWERKIT_DEFAULT_PLUGINS}")
-
-    [[ -z "$plugins_str" ]] && {
-        log_warn "lifecycle" "No plugins configured in @powerkit_plugins"
-        return 0
-    }
-
-    local items=()
-    if declare -F _parse_plugin_list &>/dev/null; then
-        _parse_plugin_list "$plugins_str"
-        items=("${_PARSED_PLUGINS[@]}")
-    else
-        IFS=',' read -r -a items <<< "$plugins_str"
-    fi
-
-    local plugin_name
-    for plugin_name in "${items[@]}"; do
-        trim_inplace plugin_name
-        [[ -z "$plugin_name" ]] && continue
-
-        # Handle group(...) wrappers
-        if [[ "$plugin_name" == group\(* ]]; then
-            plugin_name="${plugin_name#group(}"
-        fi
-        if [[ "$plugin_name" == *\) && "$plugin_name" != external\(* ]]; then
-            plugin_name="${plugin_name%)}"
-        fi
-        trim_inplace plugin_name
-        [[ -z "$plugin_name" ]] && continue
-
-        if [[ "$plugin_name" == external\(* ]]; then
-            _register_external_plugin "$plugin_name"
-        else
-            _register_plugin "$plugin_name"
-        fi
-    done
-
-    log_info "lifecycle" "Discovered ${#_PLUGINS[@]} plugins"
-}
-
-# Register an internal plugin
-_register_plugin() {
-    local name="$1"
-
-    if [[ ! "$name" =~ ^[a-zA-Z0-9_-]+$ ]]; then
-        log_warn "lifecycle" "Invalid plugin name: $name"
-        return 0
-    fi
-
-    local plugin_file="${POWERKIT_ROOT}/src/plugins/${name}.sh"
-
-    if [[ ! -f "$plugin_file" ]]; then
-        log_warn "lifecycle" "Plugin file not found: $name"
-        return 0 # Don't fail, just skip
-    fi
-
-    _PLUGINS["$name"]="$plugin_file"
-    _PLUGIN_STATES["$name"]="discovered"
-
-    log_debug "lifecycle" "Registered plugin: $name"
-    return 0
-}
-
-# Register an external plugin
-_register_external_plugin() {
-    local spec="$1"
-    # Format: external("icon"|"content"|"accent"|"accent_icon"|"ttl")
-
-    # Generate unique ID using counter + hash (no subshells)
-    ((++_EXTERNAL_PLUGIN_COUNTER))
-    local id="external_${_EXTERNAL_PLUGIN_COUNTER}_$(string_hash "$spec")"
-
-    _PLUGINS["$id"]="$spec"
-    _PLUGIN_STATES["$id"]="discovered"
-
-    log_debug "lifecycle" "Registered external plugin: $id"
-}
-
-# =============================================================================
-# Plugin Validation
-# =============================================================================
-
-# Validate all discovered plugins
-# Usage: validate_plugins
-validate_plugins() {
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        [[ "$name" == external_* ]] && continue # Skip external plugins
-
-        if _validate_plugin "$name"; then
-            _PLUGIN_STATES["$name"]="validated"
-        else
-            _PLUGIN_STATES["$name"]="invalid"
-            log_warn "lifecycle" "Plugin validation failed: $name"
-        fi
-    done
-}
-
-# Validate a single plugin
-_validate_plugin() {
-    local name="$1"
-    local plugin_file="${_PLUGINS[$name]}"
-
-    # Source the plugin to check contract compliance
-    (
-        # Run in subshell to avoid polluting environment
-        # shellcheck disable=SC1090
-        . "$plugin_file" 2>/dev/null
-
-        # Check mandatory functions exist
-        declare -F plugin_collect &>/dev/null || exit 1
-        declare -F plugin_get_content_type &>/dev/null || exit 1
-        declare -F plugin_get_presence &>/dev/null || exit 1
-        declare -F plugin_get_state &>/dev/null || exit 1
-        declare -F plugin_get_health &>/dev/null || exit 1
-        declare -F plugin_get_icon &>/dev/null || exit 1
-        declare -F plugin_render &>/dev/null || exit 1
-    )
-}
-
-# =============================================================================
-# Debug Validation (LSP - Liskov Substitution Principle)
-# =============================================================================
-# When POWERKIT_DEBUG=true, validate that plugins return valid values
-# for state, health, content_type, and presence.
-
-# Validate plugin contract return values in debug mode
-# Usage: _debug_validate_contract_values plugin_name state health content_type presence
-_debug_validate_contract_values() {
-    # Skip validation if not in debug mode
-    [[ "${POWERKIT_DEBUG:-}" != "true" ]] && return 0
-
-    local name="$1"
-    local state="$2"
-    local health="$3"
-    local content_type="$4"
-    local presence="$5"
-
-    # Validate state
-    if ! is_valid_state "$state"; then
-        log_warn "lifecycle" "Plugin '$name' returned invalid state: '$state' (expected: inactive, active, degraded, failed)"
-    fi
-
-    # Validate health
-    if ! is_valid_health "$health"; then
-        log_warn "lifecycle" "Plugin '$name' returned invalid health: '$health' (expected: ok, good, info, warning, error)"
-    fi
-
-    # Validate content_type
-    if ! is_valid_content_type "$content_type"; then
-        log_warn "lifecycle" "Plugin '$name' returned invalid content_type: '$content_type' (expected: static, dynamic)"
-    fi
-
-    # Validate presence
-    if ! is_valid_presence "$presence"; then
-        log_warn "lifecycle" "Plugin '$name' returned invalid presence: '$presence' (expected: always, conditional)"
-    fi
-}
-
-# =============================================================================
-# Plugin Initialization
-# =============================================================================
-
-# Initialize all validated plugins
-# Usage: initialize_plugins
-initialize_plugins() {
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        [[ "${_PLUGIN_STATES[$name]}" != "validated" ]] && continue
-
-        if _initialize_plugin "$name"; then
-            _PLUGIN_STATES["$name"]="initialized"
-        else
-            _PLUGIN_STATES["$name"]="init_failed"
-        fi
-    done
-
-    # After all plugins are initialized, show prompt for any missing binaries
-    if declare -F binary_prompt_missing &>/dev/null; then
-        binary_prompt_missing
-    fi
-}
-
-# Initialize a single plugin
-_initialize_plugin() {
-    local name="$1"
-    local plugin_file="${_PLUGINS[$name]}"
-
-    # Set plugin context
-    _set_plugin_context "$name"
-
-    # Source the plugin
-    # shellcheck disable=SC1090
-    . "$plugin_file"
-
-    # Check dependencies if function exists
-    if declare -F plugin_check_dependencies &>/dev/null; then
-        if ! plugin_check_dependencies; then
-            log_warn "lifecycle" "Plugin dependencies not met: $name"
-            return 1
-        fi
-    fi
-
-    # Declare options if function exists
-    if declare -F plugin_declare_options &>/dev/null; then
-        plugin_declare_options
-    fi
-
-    # Setup keybindings if function exists
-    if declare -F plugin_setup_keybindings &>/dev/null; then
-        plugin_setup_keybindings
-    fi
-
-    log_debug "lifecycle" "Initialized plugin: $name"
-    return 0
-}
-
-# =============================================================================
-# Plugin Collection
-# =============================================================================
-
-# Collect data from all initialized plugins
-# Usage: collect_plugins
-collect_plugins() {
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        [[ "${_PLUGIN_STATES[$name]}" != "initialized" ]] && continue
-        [[ "$name" == external_* ]] && continue # External plugins collect differently
-
-        _collect_plugin "$name"
-    done
-}
-
-# Collect data from a single plugin
-_collect_plugin() {
-    local name="$1"
-
-    # Get cache TTL for this plugin
-    _set_plugin_context "$name"
-    local ttl
-    ttl=$(_get_plugin_cache_ttl)
-
-    # Check cache first
-    if _plugin_cache_valid "$name" "$ttl"; then
-        log_debug "lifecycle" "Using cached data for: $name"
-        return 0
-    fi
-
-    # Source plugin and collect
-    local plugin_file="${_PLUGINS[$name]}"
-    # shellcheck disable=SC1090
-    . "$plugin_file"
-
-    # Clear previous data
-    plugin_data_clear
-
-    # Run collection
-    if plugin_collect; then
-        log_debug "lifecycle" "Collected data for: $name"
-    else
-        log_warn "lifecycle" "Collection failed for: $name"
-        _PLUGIN_STATES["$name"]="collect_failed"
-    fi
-}
-
-# =============================================================================
-# Plugin Resolution
-# =============================================================================
-
-# Plugin output structure
-declare -gA _PLUGIN_OUTPUT=()
-
-# Reset plugin output data (call at end of render cycle to free memory)
-# Usage: lifecycle_reset_cycle
-lifecycle_reset_cycle() {
-    _PLUGIN_OUTPUT=()
-}
-
-# Resolve plugin state/health/context
-# Usage: resolve_plugins
-resolve_plugins() {
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        [[ "$name" == external_* ]] && {
-            _resolve_external_plugin "$name"
-            continue
-        }
-
-        [[ "${_PLUGIN_STATES[$name]}" != "initialized" ]] && continue
-
-        _resolve_plugin "$name"
-    done
-}
-
-# Resolve a single plugin
-_resolve_plugin() {
-    local name="$1"
-
-    _set_plugin_context "$name"
-
-    # Source plugin
-    local plugin_file="${_PLUGINS[$name]}"
-    # shellcheck disable=SC1090
-    . "$plugin_file"
-
-    # Get plugin contract values
-    local content_type presence state health context content icon
-
-    content_type=$(plugin_get_content_type)
-    presence=$(plugin_get_presence)
-    state=$(plugin_get_state)
-
-    # Health is optional - defaults to "ok"
-    if declare -F plugin_get_health &>/dev/null; then
-        health=$(plugin_get_health)
-    else
-        health="ok"
-    fi
-
-    # Debug validation: check contract compliance
-    _debug_validate_contract_values "$name" "$state" "$health" "$content_type" "$presence"
-
-    # Get context if available
-    if declare -F plugin_get_context &>/dev/null; then
-        context=$(plugin_get_context)
-    else
-        context=""
-    fi
-
-    # Get rendered content
-    content=$(plugin_render)
-
-    # Get icon from plugin (plugin decides which icon to show)
-    icon=$(_get_plugin_icon)
-
-    # Check visibility using unified helper
-    local visible=1
-    is_plugin_hidden_by_presence "$presence" "$state" && visible=0
-
-    # Store output
-    _PLUGIN_OUTPUT["${name}:content"]="$content"
-    _PLUGIN_OUTPUT["${name}:content_type"]="$content_type"
-    _PLUGIN_OUTPUT["${name}:presence"]="$presence"
-    _PLUGIN_OUTPUT["${name}:state"]="$state"
-    _PLUGIN_OUTPUT["${name}:health"]="$health"
-    _PLUGIN_OUTPUT["${name}:context"]="$context"
-    _PLUGIN_OUTPUT["${name}:icon"]="$icon"
-    _PLUGIN_OUTPUT["${name}:visible"]="$visible"
-
-    log_debug "lifecycle" "Resolved plugin $name: state=$state health=$health visible=$visible"
-}
-
-# Resolve an external plugin
-_resolve_external_plugin() {
-    local name="$1"
-    local spec="${_PLUGINS[$name]}"
-
-    # Parse external plugin spec
-    # Format: external("icon"|"content"|"accent"|"accent_icon"|"ttl")
-    local icon content accent accent_icon ttl
-
-    # Parse external plugin format: external("icon"|"content"|"accent"|"accent_icon"|"ttl")
-    local icon="" content="" accent="" accent_icon="" ttl=""
-
-    if [[ "$spec" =~ external\(\"([^\"]*)\"\|\"([^\"]*)\"\|\"([^\"]*)\"\|\"([^\"]*)\"\|\"([^\"]*)\"\) ]]; then
-        icon="${BASH_REMATCH[1]}"
-        content="${BASH_REMATCH[2]}"
-        accent="${BASH_REMATCH[3]:-secondary}"
-        accent_icon="${BASH_REMATCH[4]:-active}"
-        ttl="${BASH_REMATCH[5]:-0}"
-    fi
-
-    # Execute content command
-    local output=""
-    if [[ "$content" == "\$("* || "$content" == "#("* ]]; then
-        # Command to execute
-        local cmd="${content#\$(}"
-        cmd="${cmd#\#(}"
-        cmd="${cmd%\)}"
-        output=$(eval "$cmd" 2>/dev/null || true)
-    else
-        output="$content"
-    fi
-
-    # Store output
-    _PLUGIN_OUTPUT["${name}:content"]="$output"
-    _PLUGIN_OUTPUT["${name}:icon"]="$icon"
-    _PLUGIN_OUTPUT["${name}:accent"]="$accent"
-    _PLUGIN_OUTPUT["${name}:accent_icon"]="$accent_icon"
-    _PLUGIN_OUTPUT["${name}:visible"]="1"
-    _PLUGIN_OUTPUT["${name}:external"]="1"
-
-    _PLUGIN_STATES["$name"]="resolved"
-}
-
-# =============================================================================
-# Plugin Output Access
-# =============================================================================
-
-# Get plugin output value
-# Usage: get_plugin_output "plugin_name" "key"
-get_plugin_output() {
-    local plugin="$1"
-    local key="$2"
-    printf '%s' "${_PLUGIN_OUTPUT["${plugin}:${key}"]:-}"
-}
-
-# Check if plugin is visible
-# Usage: is_plugin_visible "plugin_name"
-is_plugin_visible() {
-    local plugin="$1"
-    [[ "${_PLUGIN_OUTPUT["${plugin}:visible"]:-0}" == "1" ]]
-}
-
-# Get list of visible plugins
-# Usage: get_visible_plugins
-get_visible_plugins() {
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        is_plugin_visible "$name" && printf '%s\n' "$name"
-    done
 }
 
 # =============================================================================
@@ -547,12 +111,51 @@ _validate_plugin_output_values() {
     is_valid_state "$state" && is_valid_health "$health" && is_valid_presence "$presence"
 }
 
+# Resolve the directory of the pane being rendered, once per pane and process.
+# Call it in the parent shell so the subshells that collect plugins inherit it.
+resolve_context_pane_path() {
+    local key="${_CURRENT_PANE_ID:-active}"
+    [[ -n "${_CONTEXT_PANE_PATHS[$key]+x}" ]] && return 0
+    # shellcheck disable=SC2086 # -t and its value are two words on purpose
+    _CONTEXT_PANE_PATHS["$key"]=$(tmux display-message -p ${_CURRENT_PANE_ID:+-t "$_CURRENT_PANE_ID"} '#{pane_current_path}' 2>/dev/null)
+}
+
+# Directory that context-sensitive plugins (git, terraform) report on
+_get_context_pane_path() {
+    resolve_context_pane_path
+    printf '%s' "${_CONTEXT_PANE_PATHS[${_CURRENT_PANE_ID:-active}]}"
+}
+
+# Cache key suffix that keeps one directory's data from showing in another
+_plugin_cache_context_suffix() {
+    [[ -v _PLUGINS_WITH_CONTEXT_CHECK[$1] ]] || return 0
+    printf '_ctx_%s' "$(string_hash "$(_get_context_pane_path)")"
+}
+
+# Set the stale field (5th) of the lifecycle payload held in the named variable
+_mark_plugin_output_stale() {
+    local -n _mpos_ref="$1"
+    local delim=$'\x1f'
+    if [[ "$_mpos_ref" == *"$delim"*"$delim"*"$delim"*"$delim"* ]]; then
+        _mpos_ref="${_mpos_ref%"$delim"*}${delim}1"
+    else
+        _mpos_ref+="${delim}1"
+    fi
+}
+
 # Spawn background refresh for a plugin
 # Uses lock file to prevent concurrent refreshes
-# Usage: _spawn_plugin_refresh "plugin_name"
+# Usage: _spawn_plugin_refresh "plugin_name" "cache_key" "ttl_cache_key"
 _spawn_plugin_refresh() {
     local name="$1"
-    local lock_dir="${_CACHE_DIR}/.lock_${name}"
+    local cache_key="$2"
+    local ttl_cache_key="$3"
+    local lock_dir="${_CACHE_DIR}/.lock_${cache_key}"
+
+    # Hand the job the directory this cache key was computed for: the pane may
+    # have moved on by the time the job runs.
+    local pane_path=""
+    [[ -v _PLUGINS_WITH_CONTEXT_CHECK[$name] ]] && pane_path=$(_get_context_pane_path)
 
     # Atomic lock acquisition via mkdir
     if ! mkdir "$lock_dir" 2>/dev/null; then
@@ -573,6 +176,9 @@ _spawn_plugin_refresh() {
         name="$1"
         lock_dir="$2"
         POWERKIT_ROOT="$3"
+        cache_key="$4"
+        ttl_cache_key="$5"
+        pane_id="$6"
         export POWERKIT_ROOT
 
         # Cleanup lock on exit
@@ -586,6 +192,8 @@ _spawn_plugin_refresh() {
 
         # Set plugin context
         _set_plugin_context "$name"
+        _CURRENT_PANE_ID="$pane_id"
+        [[ -n "$7" ]] && _CONTEXT_PANE_PATHS["${pane_id:-active}"]="$7"
 
         # Source plugin
         . "$plugin_file"
@@ -595,14 +203,18 @@ _spawn_plugin_refresh() {
 
         # Check dependencies
         if declare -F plugin_check_dependencies &>/dev/null && ! plugin_check_dependencies; then
-            cache_set "plugin_${name}_data" "HIDDEN"
-            cache_set "plugin_${name}_ttl" "${_DEFAULT_CACHE_TTL_LONG:-3600}"
+            cache_clear "${cache_key}_failed"
+            cache_set "$cache_key" "HIDDEN"
+            cache_set "$ttl_cache_key" "${_DEFAULT_CACHE_TTL_LONG:-3600}"
             exit 0
         fi
 
         # Collect data
         plugin_data_clear
-        plugin_collect || exit 1
+        if ! plugin_collect; then
+            cache_set "${cache_key}_failed" "1"
+            exit 1
+        fi
 
         # Get state
         state=$(plugin_get_state)
@@ -610,13 +222,14 @@ _spawn_plugin_refresh() {
         # Check visibility using unified helper
         presence=$(plugin_get_presence)
         if is_plugin_hidden_by_presence "$presence" "$state"; then
-            cache_set "plugin_${name}_data" "HIDDEN"
+            cache_clear "${cache_key}_failed"
+            cache_set "$cache_key" "HIDDEN"
             exit 0
         fi
 
         # Get health
         if ! declare -F plugin_get_health &>/dev/null; then
-            printf 'failed'
+            printf "failed"
             exit 1
         fi
         health=$(plugin_get_health)
@@ -625,7 +238,7 @@ _spawn_plugin_refresh() {
 
         # Get icon
         if ! declare -F plugin_get_icon &>/dev/null; then
-            printf 'failed'
+            printf "failed"
             exit 1
         fi
         icon=$(plugin_get_icon)
@@ -635,12 +248,13 @@ _spawn_plugin_refresh() {
 
         output=$(_build_plugin_output "$icon" "$content" "$state" "$health")
 
-        cache_set "plugin_${name}_data" "$output"
+        cache_clear "${cache_key}_failed"
+        cache_set "$cache_key" "$output"
 
         # Cache TTL
         ttl=$(_get_plugin_cache_ttl)
-        cache_set "plugin_${name}_ttl" "$ttl"
-    ' _ "$name" "$lock_dir" "$POWERKIT_ROOT" &>/dev/null &
+        cache_set "$ttl_cache_key" "$ttl"
+    ' _ "$name" "$lock_dir" "$POWERKIT_ROOT" "$cache_key" "$ttl_cache_key" "$_CURRENT_PANE_ID" "$pane_path" &>/dev/null &
     disown
 }
 
@@ -678,26 +292,17 @@ _collect_plugin_sync() {
     # Collect data
     plugin_data_clear
     if ! plugin_collect; then
-        # Collection failed - try to return existing cache (stale is better than nothing)
-        # Uses _DEFAULT_CACHE_TTL_DAY (24h) as max fallback window
+        # Keep the last good data (its mtime stays the time of the last success)
+        # and record the failed attempt, so retries are paced like a TTL.
+        cache_set "${cache_key}_failed" "1"
         local existing_cache
         existing_cache=$(cache_get "$cache_key" "${_DEFAULT_CACHE_TTL_DAY:-86400}" 2>/dev/null)
         if [[ -n "$existing_cache" && "$existing_cache" != "HIDDEN" ]]; then
-            # Mark as stale by updating the 5th field (or appending if missing)
-            local _delim=$'\x1f'
-            if [[ "$existing_cache" == *"${_delim}"*"${_delim}"*"${_delim}"*"${_delim}"* ]]; then
-                # Already has 5 fields, replace last with "1"
-                existing_cache="${existing_cache%${_delim}*}${_delim}1"
-            else
-                # Only 4 fields, append stale=1
-                existing_cache="${existing_cache}${_delim}1"
-            fi
-            # Persist stale flag via cache_set (atomic write-temp+mv)
-            cache_set "$cache_key" "$existing_cache"
+            _mark_plugin_output_stale existing_cache
             printf '%s' "$existing_cache"
             return 0
         fi
-        # No valid cache - return HIDDEN (but don't cache HIDDEN on failure)
+        # Nothing recent enough to show (but don't cache HIDDEN on failure)
         printf 'HIDDEN'
         return 1
     fi
@@ -743,7 +348,8 @@ _collect_plugin_sync() {
     local output
     output=$(_build_plugin_output "$icon" "$content" "$state" "$health")
 
-    # Cache and return
+    # Clear stale failure marker and cache fresh output
+    cache_clear "${cache_key}_failed"
     cache_set "$cache_key" "$output"
     printf '%s' "$output"
 }
@@ -784,16 +390,21 @@ _collect_plugin_sync() {
 #       per the contract separation (lifecycle = data, renderer = UI)
 collect_plugin_render_data() {
     local name="$1"
-    local plugin_file="${POWERKIT_ROOT}/src/plugins/${name}.sh"
+    # Scoped to this call: callees and plugins read the pane through it
+    local _CURRENT_PANE_ID="${2:-$_CURRENT_PANE_ID}"
 
+    [[ "$name" =~ ^[a-zA-Z0-9_-]+$ ]] || return 1
+
+    local plugin_file="${POWERKIT_ROOT}/src/plugins/${name}.sh"
     [[ ! -f "$plugin_file" ]] && return 1
 
-    # Set plugin context
     _set_plugin_context "$name"
 
-    # Cache keys
-    local cache_key="plugin_${name}_data"
-    local ttl_cache_key="plugin_${name}_ttl"
+    # Cache keys (scoped by pane directory for context-sensitive plugins)
+    local ctx_suffix
+    ctx_suffix=$(_plugin_cache_context_suffix "$name")
+    local cache_key="plugin_${name}${ctx_suffix}_data"
+    local ttl_cache_key="plugin_${name}${ctx_suffix}_ttl"
 
     # Get TTL (use cached value to avoid sourcing plugin just for TTL)
     local ttl
@@ -801,6 +412,7 @@ collect_plugin_render_data() {
 
     # Get cache file info directly (avoid cache_get overhead for age calculation)
     local cache_file="${_CACHE_DIR}/${cache_key}"
+    local fail_file="${cache_file}_failed"
     local cache_age=-1
     local cached_data=""
 
@@ -810,6 +422,18 @@ collect_plugin_render_data() {
         mtime=$(_file_mtime "$cache_file")
         cache_age=$((now - mtime))
         cached_data=$(<"$cache_file")
+    fi
+
+    # attempt_age paces refreshes. After a failed refresh it is the age of the
+    # failure marker, while the data keeps the age of the last success.
+    local attempt_age=$cache_age
+    if [[ $cache_age -ge 0 && -f "$fail_file" ]]; then
+        attempt_age=$((now - $(_file_mtime "$fail_file")))
+        if ((cache_age > ${_DEFAULT_CACHE_TTL_DAY:-86400})); then
+            cached_data="HIDDEN" # too old to show; the marker still paces retries
+        elif [[ -n "$cached_data" && "$cached_data" != "HIDDEN" ]]; then
+            _mark_plugin_output_stale cached_data
+        fi
     fi
 
     # =========================================================================
@@ -822,7 +446,7 @@ collect_plugin_render_data() {
 
     if [[ "$lazy_loading" != "true" ]]; then
         # Lazy loading disabled - use original behavior
-        if [[ $cache_age -ge 0 && $cache_age -le $ttl && -n "$cached_data" ]]; then
+        if [[ $attempt_age -ge 0 && $attempt_age -le $ttl && -n "$cached_data" ]]; then
             printf '%s' "$cached_data"
             return 0
         fi
@@ -831,7 +455,7 @@ collect_plugin_render_data() {
     fi
 
     # FRESH: age <= TTL → return cache immediately
-    if [[ $cache_age -ge 0 && $cache_age -le $ttl && -n "$cached_data" ]]; then
+    if [[ $attempt_age -ge 0 && $attempt_age -le $ttl && -n "$cached_data" ]]; then
         # For plugins with dynamic context checks (e.g. git, terraform, docker, swap), verify visibility
         if [[ "$cached_data" != "HIDDEN" && -v _PLUGINS_WITH_CONTEXT_CHECK[$name] ]]; then
             clear_options_cache "$name" 2>/dev/null || true
@@ -855,17 +479,9 @@ collect_plugin_render_data() {
     stale_multiplier=$(get_tmux_option "@powerkit_stale_multiplier" "${POWERKIT_DEFAULT_STALE_MULTIPLIER:-3}")
     local stale_limit=$((ttl * stale_multiplier))
 
-    # STALE WINDOW: TTL < age <= TTL*multiplier → return cache + background refresh
-    # Skip if cached_data is "HIDDEN" (not valid plugin data)
-    #
-    # IMPORTANT: Do NOT mark as stale=1 here. Natural cache aging is normal behavior.
-    # The stale indicator (darker colors) should ONLY appear when there's an actual
-    # problem (API failure, collection error). This is handled in _collect_plugin_sync
-    # when plugin_collect() returns non-zero.
-    #
-    # This ensures plugins don't constantly appear "stale" just because their cache
-    # is slightly older than TTL - which would happen with TTL close to status-interval.
-    if [[ $cache_age -gt $ttl && $cache_age -le $stale_limit && -n "$cached_data" ]]; then
+    # STALE WINDOW: TTL < age <= TTL*multiplier → return cache + background refresh.
+    # Natural aging does not set the stale flag; only a failed refresh does.
+    if [[ $attempt_age -gt $ttl && $attempt_age -le $stale_limit && -n "$cached_data" ]]; then
         # For plugins with dynamic context checks, verify visibility before refresh
         if [[ -v _PLUGINS_WITH_CONTEXT_CHECK[$name] ]]; then
             clear_options_cache "$name" 2>/dev/null || true
@@ -875,15 +491,13 @@ collect_plugin_render_data() {
 
             # Use unified visibility check
             if ! _check_plugin_context_visibility; then
-                _spawn_plugin_refresh "$name"
+                _spawn_plugin_refresh "$name" "$cache_key" "$ttl_cache_key"
                 printf 'HIDDEN'
                 return 0
             fi
         fi
 
-        _spawn_plugin_refresh "$name"
-        # Return cached data AS-IS (preserve existing stale flag)
-        # If data was previously marked stale due to failure, it stays stale until fresh collection succeeds
+        _spawn_plugin_refresh "$name" "$cache_key" "$ttl_cache_key"
         printf '%s' "$cached_data"
         return 0
     fi
@@ -939,13 +553,18 @@ collect_external_plugin_render_data() {
         local cmd="${content#\$(}"
         cmd="${cmd#\#(}"
         cmd="${cmd%\)}"
-        output=$(eval "$cmd" 2>/dev/null || printf '%s' "$content")
+        # Own shell + time limit: a slow or hostile command cannot stall the
+        # render or overwrite PowerKit's own variables.
+        output=$(run_with_timeout 5 bash -c "$cmd" 2>/dev/null) || output="$content"
     elif [[ "$content" == *'$('* || "$content" == *'#('* ]]; then
         # Command substitution embedded in text - expand it
         local cmd="${content}"
         # Convert #(...) to $(...) for eval
         cmd="${cmd//#\(/\$(}"
-        output=$(eval "printf '%s' \"$cmd\"" 2>/dev/null || printf '%s' "$content")
+        # Expand the text once, like a double-quoted string, in a child shell.
+        output=$(run_with_timeout 5 bash -c 'eval "cat <<__POWERKIT_EXT__
+$1
+__POWERKIT_EXT__"' _ "$cmd" 2>/dev/null) || output="$content"
     else
         output="$content"
     fi
@@ -963,53 +582,4 @@ collect_external_plugin_render_data() {
     cache_set "$cache_key" "$result"
 
     printf '%s' "$result"
-}
-
-# Find external plugin ID by spec string
-# Since external plugins are registered with unique IDs, we need to find the ID
-# Usage: find_external_plugin_id "external(...)"
-find_external_plugin_id() {
-    local spec="$1"
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        [[ "$name" == external_* ]] || continue
-        [[ "${_PLUGINS[$name]}" == "$spec" ]] && {
-            printf '%s' "$name"
-            return 0
-        }
-    done
-    return 1
-}
-
-# =============================================================================
-# Full Lifecycle Run
-# =============================================================================
-
-# Run full plugin lifecycle
-# Usage: run_plugin_lifecycle
-run_plugin_lifecycle() {
-    log_info "lifecycle" "Starting plugin lifecycle"
-
-    discover_plugins
-    validate_plugins
-    initialize_plugins
-    collect_plugins
-    resolve_plugins
-
-    log_info "lifecycle" "Plugin lifecycle complete"
-}
-
-# Get plugin state
-# Usage: get_plugin_state "plugin_name"
-get_plugin_state() {
-    local name="$1"
-    printf '%s' "${_PLUGIN_STATES[$name]:-unknown}"
-}
-
-# List all registered plugins
-list_registered_plugins() {
-    local name
-    for name in "${!_PLUGINS[@]}"; do
-        printf '%s: %s\n' "$name" "${_PLUGIN_STATES[$name]:-unknown}"
-    done
 }

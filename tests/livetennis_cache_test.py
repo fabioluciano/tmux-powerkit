@@ -195,6 +195,59 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(cache.collect()["last_attempt"], 1000)
         fetch.assert_not_called()
 
+    def test_crash_during_marker_retirement_spends_attempt_and_clears_marker(self):
+        context = multiprocessing.get_context("fork")
+        with mock.patch.object(cache.os, "ftruncate", side_effect=lambda *_: os._exit(7)):
+            process = context.Process(target=cache.collect)
+            process.start()
+            process.join(5)
+        self.assertEqual(process.exitcode, 7)
+        self.assertEqual((self.directory / "quota.lock").read_bytes(), cache.UNINITIALIZED)
+        with mock.patch.object(cache, "fetch") as fetch:
+            result = cache.collect()
+        fetch.assert_not_called()
+        self.assertEqual((result["state"], result["last_attempt"]), ("failed", 1000))
+        self.assertEqual((self.directory / "quota.lock").read_bytes(), b"")
+
+    def test_interrupted_first_lock_creation_recovers_on_next_collect(self):
+        context = multiprocessing.get_context("fork")
+        with mock.patch.object(cache.fcntl, "flock", side_effect=lambda *_: os._exit(7)):
+            process = context.Process(target=cache.collect)
+            process.start()
+            process.join(5)
+        self.assertEqual(process.exitcode, 7)
+        result, fetch = self.success()
+        self.assertEqual(result["state"], "active")
+        fetch.assert_called_once_with(KEY)
+
+    def test_first_lock_winner_can_initialize_before_lock_creator(self):
+        flock = fcntl.flock
+        opened, release = threading.Event(), threading.Event()
+        outputs = []
+        creator = threading.Thread(target=lambda: outputs.append(cache.collect()))
+
+        def pause_creator(descriptor, operation):
+            if threading.current_thread() is creator:
+                opened.set()
+                if not release.wait(5):
+                    raise TimeoutError("first worker did not resume")
+            return flock(descriptor, operation)
+
+        rows = cache.snapshot(payload(), KEY)
+        with mock.patch.object(cache.fcntl, "flock", side_effect=pause_creator), \
+                mock.patch.object(cache, "fetch", return_value=rows) as fetch:
+            creator.start()
+            try:
+                self.assertTrue(opened.wait(5))
+                winner = cache.collect()
+            finally:
+                release.set()
+                creator.join(5)
+        self.assertFalse(creator.is_alive())
+        self.assertEqual(winner["state"], "active")
+        self.assertEqual(outputs, [winner])
+        fetch.assert_called_once_with(KEY)
+
     def test_concurrent_processes_make_one_real_http_request(self):
         context = multiprocessing.get_context("spawn")
         queue = context.Queue()
@@ -238,7 +291,16 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(cache.collect()["state"], "failed")
         fetch.assert_not_called()
 
+    def test_missing_state_with_legacy_lock_never_resets_quota(self):
+        self.directory.mkdir(parents=True)
+        (self.directory / "quota.lock").touch(mode=0o600)
+        with mock.patch.object(cache, "fetch") as fetch:
+            self.assertEqual(cache.collect()["state"], "failed")
+        fetch.assert_not_called()
+
     def test_unreadable_state_prevents_fetch(self):
+        self.success()
+        self.now.return_value = 1900
         with mock.patch.object(cache, "read_state", side_effect=PermissionError()), \
                 mock.patch.object(cache, "fetch") as fetch:
             self.assertEqual(cache.collect()["state"], "failed")
@@ -269,6 +331,8 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(result["state"], "failed")
 
     def test_directory_fsync_failure_prevents_http(self):
+        self.success()
+        self.now.return_value = 1900
         original = cache.os.fsync
         def sync(descriptor):
             if stat.S_ISDIR(os.fstat(descriptor).st_mode):
@@ -278,7 +342,7 @@ class CacheTests(unittest.TestCase):
                 mock.patch.object(cache, "fetch") as fetch:
             cache.collect()
         fetch.assert_not_called()
-        self.assertEqual(json.loads(self.state.read_text())["attempted_at"], 1000)
+        self.assertEqual(json.loads(self.state.read_text())["attempted_at"], 1900)
         with mock.patch.object(cache, "fetch") as fetch:
             cache.collect()
         fetch.assert_not_called()

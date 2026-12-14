@@ -5,17 +5,17 @@
       "object": "bucket",
       "start_time": 1752163200,
       "end_time": 1752249600,
-      "result": [
+      "results": [
         {
           "object": "organization.usage.completions.result",
           "input_tokens": 1500,
           "output_tokens": 1000,
-          "num_requests": 8,
-          "cached_tokens": 200
+          "num_model_requests": 8,
+          "input_cached_tokens": 200
         }
       ]
     }
   ],
   "has_more": true,
-  "next_page": "cursor-2"
+  "next_page": "cursor+2&remaining"
 }

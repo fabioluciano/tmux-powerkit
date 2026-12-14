@@ -177,10 +177,11 @@ _get_api_url() {
     bb_url=$(get_option "url")
 
     if [[ "$bb_type" == "datacenter" ]]; then
-        [[ -z "$bb_url" ]] && return 1
+        [[ "$bb_url" =~ ^[Hh][Tt][Tt][Pp][Ss]://[^[:space:]]+$ ]] || return 1
         printf '%s' "${bb_url%/}"
     else
         if [[ -n "$bb_url" ]]; then
+            [[ "${bb_url,,}" =~ ^https://api\.bitbucket\.org(:443)?(/|$) ]] || return 1
             printf '%s' "${bb_url%/}"
         else
             printf '%s' "$BITBUCKET_CLOUD_API"
@@ -200,6 +201,7 @@ _bb_api_call() {
     if [[ "$bb_type" == "datacenter" ]]; then
         api_fetch_with_bearer "$url" "$token" 5
     else
+        [[ "${url,,}" =~ ^https://api\.bitbucket\.org(:443)?(/|$) ]] || return 1
         api_fetch_with_basic_config "$url" "$email" "$token" 5
     fi
 }

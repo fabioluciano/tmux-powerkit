@@ -468,7 +468,7 @@ _geocode_city() {
 
     # URL encode city name (spaces -> %20, commas -> %2C)
     local encoded_city
-    encoded_city=$(printf '%s' "$city" | sed 's/ /%20/g; s/,/%2C/g')
+    encoded_city=$(url_encode "$city")
 
     local url="https://geocoding-api.open-meteo.com/v1/search?name=${encoded_city}&count=1&language=en&format=json"
 

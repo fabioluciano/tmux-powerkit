@@ -11,13 +11,18 @@ _die_mismatch() { echo "[shim] URL mismatch" >&2; exit 70; }
 # parse curl args to find URL and detect -f flag
 URL=""
 HAS_F=0
+WRITE_FORMAT=""
+AUTH_HEADER=""
 while [[ $# -gt 0 ]]; do
     case "$1" in
         -sf) HAS_F=1 ;;
         -s) ;;
         -f) HAS_F=1 ;;
-        -w|-o|-X) shift ;;
-        -H|--connect-timeout|--max-time|--retry|--retry-delay) shift ;;
+        -w|--write-out) WRITE_FORMAT="$2"; shift ;;
+        -H|--header)
+            if [[ "$2" == @- ]]; then IFS= read -r AUTH_HEADER; fi
+            shift ;;
+        -o|-X|--config|--proto|--connect-timeout|--max-time|--retry|--retry-delay) shift ;;
         --*) ;;
         -*) ;;
         *) URL="$1" ;;
@@ -33,7 +38,7 @@ done
 # read counter + find manifest line
 read -r IDX <"$COUNTER_FILE" 2>/dev/null || IDX=0
 CURRENT=0
-while IFS=$'\t' read -r st file rx _; do
+while IFS=$'\t' read -r st file rx expected_auth; do
     [[ -z "${st// }" || "$st" == "#"* ]] && continue
     [[ $CURRENT -eq $IDX ]] && { STATUS="$st"; BODY_FILE="$file"; REGEX="$rx"; break; }
     ((CURRENT++))
@@ -43,12 +48,10 @@ done < "$MANIFEST"
 
 # validate URL
 [[ ! "$URL" =~ $REGEX ]] && _die_mismatch
+if [[ -n "$expected_auth" && "$AUTH_HEADER" != "$expected_auth" ]]; then _die_mismatch; fi
 
 # increment counter
 echo "$((IDX + 1))" >"$COUNTER_FILE"
-
-# write last_status for adapter
-printf '%s' "$STATUS" >"$STATE_DIR/last_status"
 
 # output body
 BODY_PATH="$BODY_FILE"
@@ -60,4 +63,5 @@ BODY_PATH="$BODY_FILE"
 
 # exit: only honour -f (exit 22 on 4xx/5xx). Without -f, exit 0 even on errors (matching real curl).
 [[ "$HAS_F" -eq 1 && "$STATUS" =~ ^[45] ]] && exit 22
+if [[ -n "$WRITE_FORMAT" ]]; then printf '%s' "${WRITE_FORMAT//'%{http_code}'/$STATUS}"; fi
 exit 0

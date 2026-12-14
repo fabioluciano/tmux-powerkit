@@ -226,6 +226,7 @@ EOF
         is_macos() { return 0; }
         is_linux() { return 1; }
         is_fanless_mac() { return 1; }
+        binary_get_path() { return 1; }  # ignore any real powerkit-* binary on this host
         _set_plugin_context fan
         plugin_declare_options
         plugin_collect 2>/dev/null || true
@@ -539,6 +540,36 @@ EOF
     assert_success
     assert_output --partial "health=error"
     assert_output --partial "render=CRIT"
+}
+@test "sysstatus: standalone CPU counts system load and rejects missing measurements" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/sysstatus.sh"
+        _set_plugin_context sysstatus
+        plugin_declare_options
+        _datastore_set memory percent 50
+        _datastore_set disk max_percent 40
+        is_macos() { [[ "$platform" == macos ]]; }
+        is_linux() { [[ "$platform" == linux ]]; }
+        top() { printf "%s\n" "$cpu_sample"; }
+        has_cmd() { return 1; }
+        for platform in macos linux; do
+            if [[ "$platform" == macos ]]; then
+                cpu_sample="CPU usage: 2.00% user, 94.00% sys, 4.00% idle"
+            else
+                cpu_sample="%Cpu(s):  2.0 us, 94.0 sy,  0.0 ni,  4.0 id,  0.0 wa,  0.0 hi,  0.0 si,  0.0 st"
+            fi
+            plugin_collect
+            printf "%s=%s\n" "$platform" "$(plugin_render)"
+        done
+        cpu_sample="%Cpu(s): 2.0 us"
+        plugin_collect
+        printf "missing=%s\n" "$(plugin_render)"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_line --index 0 'macos=CRIT'
+    assert_line --index 1 'linux=CRIT'
+    refute_line --index 2 'missing=OK'
 }
 
 @test "sysstatus: plugin_get_icon returns non-empty" {

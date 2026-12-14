@@ -29,7 +29,9 @@ BATS_FILES=(
     # === Helpers ===
     "$SCRIPT_DIR/tmux_smoke.bats"
     "$SCRIPT_DIR/security.bats"
+    "$SCRIPT_DIR/security_curl_argv.bats"
     "$SCRIPT_DIR/ci_workflows.bats"
+    "$SCRIPT_DIR/docs.bats"
     "$SCRIPT_DIR/aiquotas.bats"
 
     # === Core ===
@@ -114,6 +116,16 @@ BATS_FILES=(
 for test_file in "${BATS_FILES[@]}"; do
     [[ -f "$test_file" ]] || {
         echo "ERROR: Required Bats suite missing: $test_file" >&2
+        exit 1
+    }
+done
+
+# A suite left out of the list would silently never run.
+declare -A registered=()
+for test_file in "${BATS_FILES[@]}"; do registered["$test_file"]=1; done
+for test_file in "$SCRIPT_DIR"/*.bats; do
+    [[ -v registered["$test_file"] ]] || {
+        echo "ERROR: Bats suite not registered in test_bats.sh: $test_file" >&2
         exit 1
     }
 done

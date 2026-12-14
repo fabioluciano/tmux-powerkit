@@ -42,7 +42,7 @@ MICROPHONE = powerkit-microphone
 
 ALL_TARGETS = $(BRIGHTNESS) $(NOWPLAYING) $(TEMPERATURE) $(GPU) $(MICROPHONE)
 
-.PHONY: all clean install info help $(ALL_TARGETS)
+.PHONY: all clean install info help
 
 all: info $(ALL_TARGETS)
 

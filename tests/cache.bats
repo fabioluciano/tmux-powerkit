@@ -18,6 +18,14 @@ setup() {
     assert_failure
     assert_output "value"
 }
+@test "cache_set reports a failed replacement" {
+    run bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh"
+        mkdir -p "$_CACHE_DIR/blocked"
+        cache_set blocked value
+    '
+    assert_failure
+}
 
 # =============================================================================
 # cache_valid
@@ -253,4 +261,15 @@ setup() {
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output "alpha|beta"
+}
+
+@test "cache directory is created private to the user" {
+    run bash -c '
+        export XDG_CACHE_HOME="$1/fresh"
+        source "$2/src/core/bootstrap.sh"
+        cache_set probe value
+        ls -ld "$XDG_CACHE_HOME/tmux-powerkit" "$_CACHE_DIR" | cut -c1-10 | sort -u
+    ' _ "$BATS_TEST_TMPDIR" "$POWERKIT_ROOT"
+    assert_success
+    assert_output "drwx------"
 }

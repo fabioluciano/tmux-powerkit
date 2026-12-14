@@ -18,6 +18,7 @@ URL = "https://api.livetennisapi.com/api/public/v1/matches?status=live&limit=200
 INTERVAL = 900  # At most 96 attempts per day, below the free allowance of 100.
 MAX_BYTES = 2 * 1024 * 1024
 TIMEOUT = 8
+UNINITIALIZED = b"uninitialized\n"
 
 
 def clean(value, key="", limit=32):
@@ -123,6 +124,37 @@ def private_file(path, flags):
     return descriptor
 
 
+def _sync_dir(path: Path) -> None:
+    directory = os.open(str(path), os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def _open_quota_lock(path: Path) -> int:
+    try:
+        return private_file(path, os.O_RDWR)
+    except FileNotFoundError:
+        # Publish the marker and the lock inode together; an empty legacy lock is ambiguous.
+        descriptor, temporary = tempfile.mkstemp(prefix=".quota-", dir=str(path.parent))
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(UNINITIALIZED)
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+                _sync_dir(path.parent)
+            except FileExistsError:
+                pass
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return private_file(path, os.O_RDWR)
+
+
 def read_state(path):
     with os.fdopen(private_file(path, os.O_RDONLY), "r", encoding="utf-8") as stream:
         state = json.loads(stream.read(MAX_BYTES + 1))
@@ -153,11 +185,7 @@ def save_state(path, state):
             stream.flush()
             os.fsync(stream.fileno())
         os.replace(temporary, str(path))
-        directory = os.open(str(path.parent), os.O_RDONLY)
-        try:
-            os.fsync(directory)
-        finally:
-            os.close(directory)
+        _sync_dir(path.parent)
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
@@ -210,29 +238,31 @@ def collect(player=""):
             raise OSError("unsafe directory")
         directory.chmod(0o700)
         path, lock = directory / "state.json", directory / "quota.lock"
-        created = False
-        try:
-            descriptor = private_file(lock, os.O_CREAT | os.O_EXCL | os.O_RDWR)
-            created = True
-        except FileExistsError:
-            descriptor = private_file(lock, os.O_RDWR)
+        descriptor = _open_quota_lock(lock)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return result(read_state(path), now, player, key)
+        initializing = os.read(descriptor, len(UNINITIALIZED) + 1) == UNINITIALIZED
         try:
             state = read_state(path)
         except FileNotFoundError:
-            if not created:
+            if not initializing:
                 raise
-            state = {"version": 1, "attempted_at": 0, "snapshot_at": None,
+            state = {"version": 1, "attempted_at": None, "snapshot_at": None,
                      "rows": [], "partial": False, "last_error": None}
-        # Persist the reservation before sending. Crashes and failed requests spend it.
+        # Persist the reservation before retiring the marker. Crashes after saving spend it.
         now = time.time()
-        if state["attempted_at"] and now - state["attempted_at"] < INTERVAL:
+        if state["attempted_at"] is not None and now - state["attempted_at"] < INTERVAL:
+            if initializing:
+                os.ftruncate(descriptor, 0)
+                os.fsync(descriptor)
             return result(state, now, player, key)
         state["attempted_at"], state["last_error"] = now, "pending"
         save_state(path, state)
+        if initializing:
+            os.ftruncate(descriptor, 0)
+            os.fsync(descriptor)
         try:
             rows, partial = fetch(key)
             state.update(rows=rows, partial=partial, snapshot_at=time.time(), last_error=None)

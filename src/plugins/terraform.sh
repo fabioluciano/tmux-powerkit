@@ -87,14 +87,14 @@ plugin_get_presence() { printf 'conditional'; }
 # disappears immediately when switching to a non-Terraform directory
 plugin_should_be_active() {
     local path
-    path=$(tmux display-message -p '#{pane_current_path}' 2>/dev/null)
+    path=$(_get_context_pane_path)
     [[ -n "$path" && -d "$path" ]] && _is_tf_directory "$path"
 }
 
 plugin_get_state() {
     local workspace=$(plugin_data_get "workspace")
     local has_pending=$(plugin_data_get "has_pending")
-    
+
     if [[ -z "$workspace" ]]; then
         printf 'inactive'
     elif [[ "$has_pending" == "1" ]]; then
@@ -109,12 +109,12 @@ plugin_get_health() {
     local has_pending=$(plugin_data_get "has_pending")
     local warn_on_prod=$(get_option "warn_on_prod")
     local prod_keywords=$(get_option "prod_keywords")
-    
+
     if [[ -z "$workspace" ]]; then
         printf 'ok'
         return
     fi
-    
+
     # Check if in production workspace
     if [[ "$warn_on_prod" == "true" ]]; then
         local IFS=','
@@ -126,13 +126,13 @@ plugin_get_health() {
             fi
         done
     fi
-    
+
     # Check for pending changes
     if [[ "$has_pending" == "1" ]]; then
         printf 'warning'
         return
     fi
-    
+
     printf 'ok'
 }
 
@@ -140,12 +140,12 @@ plugin_get_context() {
     local workspace=$(plugin_data_get "workspace")
     local has_pending=$(plugin_data_get "has_pending")
     local prod_keywords=$(get_option "prod_keywords")
-    
+
     if [[ -z "$workspace" ]]; then
         printf 'none'
         return
     fi
-    
+
     # Check for production
     local IFS=','
     for keyword in $prod_keywords; do
@@ -155,7 +155,7 @@ plugin_get_context() {
             return
         fi
     done
-    
+
     if [[ "$workspace" == "default" ]]; then
         [[ "$has_pending" == "1" ]] && printf 'default_pending' || printf 'default'
     elif [[ "${workspace,,}" == *stag* || "${workspace,,}" == *staging* ]]; then
@@ -180,17 +180,25 @@ _detect_tool() {
     local preferred=$(get_option "tool")
 
     case "$preferred" in
-        tofu)
-            has_cmd tofu && { printf 'tofu'; return 0; }
-            ;;
-        terraform)
-            has_cmd terraform && { printf 'terraform'; return 0; }
-            ;;
-        auto|*)
-            # Auto-detect: prefer terraform, fallback to tofu
-            has_cmd terraform && { printf 'terraform'; return 0; }
-            has_cmd tofu && { printf 'tofu'; return 0; }
-            ;;
+    tofu)
+        has_cmd tofu && {
+            printf 'tofu'; return 0
+        }
+        ;;
+    terraform)
+        has_cmd terraform && {
+            printf 'terraform'; return 0
+        }
+        ;;
+    auto | *)
+        # Auto-detect: prefer terraform, fallback to tofu
+        has_cmd terraform && {
+            printf 'terraform'; return 0
+        }
+        has_cmd tofu && {
+            printf 'tofu'; return 0
+        }
+        ;;
     esac
     return 1
 }
@@ -226,26 +234,37 @@ _has_pending_changes() {
 _get_terraform_workspace() {
     local path="$1"
     local tool="$2"
-    
-    # Method 1: Read from environment file (fastest, no command execution)
-    local env_file="${path}/.terraform/environment"
-    if [[ -f "$env_file" ]]; then
-        cat "$env_file" 2>/dev/null
+
+    # Same precedence as the CLI, without running it on every refresh.
+    # shortcut: a TF_WORKSPACE exported only inside the pane's shell is not
+    # visible to the status job; set it in tmux's environment to have it shown.
+    if [[ -n "${TF_WORKSPACE:-}" ]]; then
+        printf '%s' "$TF_WORKSPACE"
         return 0
     fi
-    
-    # Method 2: Use tool command
+
+    local data_dir="${TF_DATA_DIR:-.terraform}"
+    [[ "$data_dir" == /* ]] || data_dir="${path}/${data_dir}"
+    if [[ -s "${data_dir}/environment" ]]; then
+        printf '%s' "$(<"${data_dir}/environment")"
+        return 0
+    fi
+
     if [[ -n "$tool" ]]; then
         local ws
         ws=$(cd "$path" && "$tool" workspace show 2>/dev/null)
-        [[ -n "$ws" ]] && { printf '%s' "$ws"; return 0; }
+        [[ -n "$ws" ]] && {
+            printf '%s' "$ws"
+            return 0
+        }
     fi
-    
+
     printf 'default'
 }
 
 plugin_collect() {
-    local path=$(tmux display-message -p '#{pane_current_path}' 2>/dev/null)
+    local path
+    path=$(_get_context_pane_path)
     [[ -z "$path" || ! -d "$path" ]] && return 0
 
     # Only show in Terraform directories
@@ -294,4 +313,3 @@ plugin_setup_keybindings() {
     # terraform_workspace_selector uses display-menu (not popup)
     pk_bind_shell "$ws_key" "bash '$helper_script' select" "terraform:workspace"
 }
-

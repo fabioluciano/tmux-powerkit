@@ -196,11 +196,6 @@ _fetch_jira_breakdown() {
 
     [[ -z "$domain" || -z "$email" || -z "$token" ]] && return 1
 
-    local in_progress=0
-    local todo=0
-    local flagged=0
-    local next_token=""
-
     # Avoid exposing email+token in process argv. The credential pair
     # is written to a mode-600 temp curl config and removed via a RETURN
     # trap; the URL stays in argv, not the secret.
@@ -215,12 +210,13 @@ _fetch_jira_breakdown() {
     local next_token=""
     local page_count=0
     local max_pages=10
+    local completed=false
+    local -A seen_tokens=()
 
-    while true; do
-        ((page_count++ > max_pages)) && break
-        # Build curl args; the credential pair is in $jira_creds (not argv)
+    while ((page_count < max_pages)); do
+        ((++page_count))
         local curl_args=(
-            -sf --connect-timeout 10 --max-time 20
+            -sf --proto '=https' --max-redirs 0 --connect-timeout 10 --max-time 20
             --config "$jira_creds"
             -H "Content-Type: application/json"
             -H "Accept: application/json"
@@ -248,6 +244,10 @@ _fetch_jira_breakdown() {
             return 1
         fi
 
+        if ! jq -e '(.issues | type) == "array" and (.isLast | type) == "boolean"' &>/dev/null <<<"$response"; then
+            return 1
+        fi
+
         # Count issues by status category
         # customfield_10177 = Início Impedimento (not null = has impediment start)
         # customfield_10178 = Fim Impedimento (null = impediment not ended)
@@ -256,23 +256,32 @@ _fetch_jira_breakdown() {
 
             # Check if flagged (by impediment fields OR by status name)
             if [[ "$is_flagged" == "true" ]] || _is_blocked_by_status "$status_name"; then
-                ((flagged++))
+                ((++flagged))
             elif [[ "$status_category" == "In Progress" ]]; then
-                ((in_progress++))
+                ((++in_progress))
             elif [[ "$status_category" == "To Do" ]]; then
-                ((todo++))
+                ((++todo))
             fi
         done < <(echo "$response" | jq -r '.issues[]? | "\(.fields.status.name // "Unknown")|\(.fields.status.statusCategory.name // "Unknown")|\(if (.fields.customfield_10177 != null and .fields.customfield_10178 == null) then "true" else "false" end)"' 2>/dev/null)
 
-        # Check if last page
+        # Check if last page (avoid jq `//` since false is falsy)
         local is_last
-        is_last=$(echo "$response" | jq -r '.isLast // true' 2>/dev/null)
-        [[ "$is_last" == "true" ]] && break
+        is_last=$(jq -r 'if .isLast == true then "true" elif .isLast == false then "false" else "" end' 2>/dev/null <<<"$response")
+        if [[ "$is_last" == "true" ]]; then
+            completed=true
+            break
+        elif [[ "$is_last" != "false" ]]; then
+            return 1
+        fi
 
         # Get next page token
-        next_token=$(echo "$response" | jq -r '.nextPageToken // empty' 2>/dev/null)
-        [[ -z "$next_token" ]] && break
+        next_token=$(jq -r 'if (.nextPageToken | type) == "string" and (.nextPageToken | length) > 0 then .nextPageToken else "" end' 2>/dev/null <<<"$response")
+        [[ -z "$next_token" ]] && return 1
+        [[ -n "${seen_tokens[$next_token]+x}" ]] && return 1
+        seen_tokens["$next_token"]=1
     done
+
+    [[ "$completed" == true ]] || return 1
 
     # Return as pipe-separated values
     printf '%d|%d|%d' "$in_progress" "$todo" "$flagged"

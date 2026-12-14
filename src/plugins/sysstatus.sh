@@ -63,13 +63,24 @@ plugin_get_health() {
     disk_health=$(plugin_data_get "disk_health")
     temp_health=$(plugin_data_get "temp_health")
 
-    # Aggregate using health_max (returns worst case)
+    # Aggregate using health_max; missing core metrics degrade health instead of reporting ok
     local worst_health="ok"
+    local missing=0 m
 
-    [[ -n "$cpu_health" ]] && worst_health=$(health_max "$worst_health" "$cpu_health")
-    [[ -n "$mem_health" ]] && worst_health=$(health_max "$worst_health" "$mem_health")
-    [[ -n "$disk_health" ]] && worst_health=$(health_max "$worst_health" "$disk_health")
-    [[ -n "$temp_health" ]] && worst_health=$(health_max "$worst_health" "$temp_health")
+    for m in "$cpu_health" "$mem_health" "$disk_health"; do
+        case "$m" in
+        ok | warning | error) worst_health=$(health_max "$worst_health" "$m") ;;
+        *) ((++missing)) ;;
+        esac
+    done
+
+    [[ -n "$temp_health" && "$temp_health" != "unknown" ]] && worst_health=$(health_max "$worst_health" "$temp_health")
+
+    if ((missing == 3)); then
+        worst_health=$(health_max "$worst_health" "error")
+    elif ((missing > 0)); then
+        worst_health=$(health_max "$worst_health" "warning")
+    fi
 
     printf '%s' "$worst_health"
 }
@@ -108,14 +119,17 @@ _collect_cpu_health() {
     local cpu_pct=""
 
     if is_macos; then
-        # macOS: top -l1 sample
-        cpu_pct=$(top -l1 2>/dev/null | awk '/^CPU usage/ {gsub(/%/,""); print $3}')
+        # macOS: top -l1 sample (busy = 100 - idle so user+sys are counted)
+        cpu_pct=$(top -l1 2>/dev/null | awk '/^CPU usage/ {if (match($0, /[0-9]+(\.[0-9]+)?%[[:space:]]*idle/)) {s=substr($0, RSTART, RLENGTH); sub(/%.*/, "", s); v=100-s; if (v<0) v=0; printf "%.0f", v}}')
     elif is_linux; then
-        # Linux: top -bn1 batch mode
-        cpu_pct=$(top -bn1 2>/dev/null | awk '/^%Cpu/ {gsub(/[^0-9.]/,"",$2); print $2}')
+        # Linux: top -bn1 batch mode (busy = 100 - idle so us+sy+wa+... are counted)
+        cpu_pct=$(top -bn1 2>/dev/null | awk '/^%Cpu/ {if (match($0, /[0-9]+(\.[0-9]+)?[[:space:]]*%?[[:space:]]*id/)) {s=substr($0, RSTART, RLENGTH); sub(/[^0-9.].*/, "", s); v=100-s; if (v<0) v=0; printf "%.0f", v}}')
     fi
 
-    cpu_pct=$(extract_numeric "${cpu_pct:-0}")
+    if [[ ! "$cpu_pct" =~ ^[0-9]+$ ]]; then
+        printf 'unknown'
+        return 1
+    fi
 
     evaluate_threshold_health "$cpu_pct" "$warn_th" "$crit_th"
 }
@@ -132,16 +146,21 @@ _collect_mem_health() {
     if is_macos; then
         # macOS: memory_pressure
         local free_pct
-        free_pct=$(memory_pressure 2>/dev/null | awk '/System-wide memory free percentage:/ {print $5}' | tr -d '%')
-        [[ -n "$free_pct" ]] && mem_pct=$((100 - free_pct))
+        free_pct=$(memory_pressure 2>/dev/null | awk '/System-wide memory free percentage:/ {gsub(/%/,"",$5); print $5}')
+        if [[ "$free_pct" =~ ^[0-9]+([.][0-9]+)?$ ]]; then
+            mem_pct=$((100 - ${free_pct%%.*}))
+        fi
     elif is_linux; then
         # Linux: /proc/meminfo
         local mem_info
         mem_info=$(awk '/^MemAvailable/ {avail=$2} /^MemTotal/ {total=$2} END {if (total>0) printf "%.0f", (total-avail)/total*100}' /proc/meminfo 2>/dev/null)
-        [[ -n "$mem_info" ]] && mem_pct="$mem_info"
+        [[ "$mem_info" =~ ^[0-9]+$ ]] && mem_pct="$mem_info"
     fi
 
-    mem_pct=$(extract_numeric "${mem_pct:-0}")
+    if [[ ! "$mem_pct" =~ ^[0-9]+$ ]]; then
+        printf 'unknown'
+        return 1
+    fi
 
     evaluate_threshold_health "$mem_pct" "$warn_th" "$crit_th"
 }
@@ -157,7 +176,10 @@ _collect_disk_health() {
     local disk_pct
     disk_pct=$(df / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5}')
 
-    disk_pct=$(extract_numeric "${disk_pct:-0}")
+    if [[ ! "$disk_pct" =~ ^[0-9]+$ ]]; then
+        printf 'unknown'
+        return 1
+    fi
 
     evaluate_threshold_health "$disk_pct" "$warn_th" "$crit_th"
 }
@@ -203,57 +225,76 @@ _collect_temp_health() {
 # =============================================================================
 
 plugin_collect() {
-    # Collect individual metrics and compute health
-    plugin_data_set "cpu_health" "$(_collect_cpu_health)"
-    plugin_data_set "mem_health" "$(_collect_mem_health)"
-    plugin_data_set "disk_health" "$(_collect_disk_health)"
+    local cpu_health mem_health disk_health temp_health
+    cpu_health=$(_collect_cpu_health) || true
+    mem_health=$(_collect_mem_health) || true
+    disk_health=$(_collect_disk_health) || true
 
-    local temp_health
-    temp_health=$(_collect_temp_health)
-    [[ -n "$temp_health" ]] && plugin_data_set "temp_health" "$temp_health"
+    plugin_data_set "cpu_health" "${cpu_health:-unknown}"
+    plugin_data_set "mem_health" "${mem_health:-unknown}"
+    plugin_data_set "disk_health" "${disk_health:-unknown}"
 
-    # Always return 0 — temp sensor absence is not a failure
+    temp_health=$(_collect_temp_health) || temp_health=""
+    plugin_data_set "temp_health" "$temp_health"
+
+    # Return failure only if all core metrics failed so stale cache is preserved
+    [[ "${cpu_health:-unknown}" == "unknown" && "${mem_health:-unknown}" == "unknown" && "${disk_health:-unknown}" == "unknown" ]] && return 1
     return 0
 }
 
 plugin_render() {
-    local format health
+    local format health cpu_health mem_health disk_health temp_health
     format=$(get_option "format")
     health=$(plugin_get_health)
+    cpu_health=$(plugin_data_get "cpu_health")
+    mem_health=$(plugin_data_get "mem_health")
+    disk_health=$(plugin_data_get "disk_health")
+    temp_health=$(plugin_data_get "temp_health")
 
     case "$format" in
     count)
-        local warn_count=0 crit_count=0
+        local warn_count=0 crit_count=0 unknown_count=0 m
 
-        [[ $(plugin_data_get "cpu_health") == "warning" ]] && ((warn_count++))
-        [[ $(plugin_data_get "cpu_health") == "error" ]] && ((crit_count++))
-        [[ $(plugin_data_get "mem_health") == "warning" ]] && ((warn_count++))
-        [[ $(plugin_data_get "mem_health") == "error" ]] && ((crit_count++))
-        [[ $(plugin_data_get "disk_health") == "warning" ]] && ((warn_count++))
-        [[ $(plugin_data_get "disk_health") == "error" ]] && ((crit_count++))
-        [[ $(plugin_data_get "temp_health") == "warning" ]] && ((warn_count++))
-        [[ $(plugin_data_get "temp_health") == "error" ]] && ((crit_count++))
-
+        for m in "$cpu_health" "$mem_health" "$disk_health" "$temp_health"; do
+            [[ "$m" == "warning" ]] && ((++warn_count))
+            [[ "$m" == "error" ]] && ((++crit_count))
+        done
+        for m in "$cpu_health" "$mem_health" "$disk_health"; do
+            [[ -z "$m" || "$m" == "unknown" ]] && ((++unknown_count))
+        done
         if ((crit_count > 0)); then
             printf '%d CRIT' "$crit_count"
         elif ((warn_count > 0)); then
             printf '%d WARN' "$warn_count"
+        elif ((unknown_count > 0)); then
+            printf '%d UNK' "$unknown_count"
         else
             printf 'OK'
         fi
         ;;
     detail)
-        # Show critical metrics only
         local details=()
 
-        [[ $(plugin_data_get "cpu_health") == "error" ]] && details+=("CPU CRIT")
-        [[ $(plugin_data_get "cpu_health") == "warning" ]] && details+=("CPU WARN")
-        [[ $(plugin_data_get "mem_health") == "error" ]] && details+=("MEM CRIT")
-        [[ $(plugin_data_get "mem_health") == "warning" ]] && details+=("MEM WARN")
-        [[ $(plugin_data_get "disk_health") == "error" ]] && details+=("DISK CRIT")
-        [[ $(plugin_data_get "disk_health") == "warning" ]] && details+=("DISK WARN")
-        [[ $(plugin_data_get "temp_health") == "error" ]] && details+=("TEMP CRIT")
-        [[ $(plugin_data_get "temp_health") == "warning" ]] && details+=("TEMP WARN")
+        case "$cpu_health" in
+        error) details+=("CPU CRIT") ;;
+        warning) details+=("CPU WARN") ;;
+        ok) ;;
+        *) details+=("CPU UNK") ;;
+        esac
+        case "$mem_health" in
+        error) details+=("MEM CRIT") ;;
+        warning) details+=("MEM WARN") ;;
+        ok) ;;
+        *) details+=("MEM UNK") ;;
+        esac
+        case "$disk_health" in
+        error) details+=("DISK CRIT") ;;
+        warning) details+=("DISK WARN") ;;
+        ok) ;;
+        *) details+=("DISK UNK") ;;
+        esac
+        [[ "$temp_health" == "error" ]] && details+=("TEMP CRIT")
+        [[ "$temp_health" == "warning" ]] && details+=("TEMP WARN")
 
         if [[ ${#details[@]} -eq 0 ]]; then
             printf 'OK'

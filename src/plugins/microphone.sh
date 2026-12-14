@@ -47,7 +47,7 @@ plugin_check_dependencies() {
         return 0
     fi
     if is_linux; then
-        require_any_cmd "pactl" "amixer" 1  # Optional
+        require_any_cmd "pactl" "amixer" 1 # Optional
     fi
     return 0
 }
@@ -87,7 +87,9 @@ plugin_get_health() {
     mute=$(plugin_data_get "mute")
 
     # Plugin is hidden when inactive, but return ok for consistency
-    [[ "$status" != "active" ]] && { printf 'ok'; return; }
+    [[ "$status" != "active" ]] && {
+        printf 'ok'; return
+    }
     # Active: muted = warning (needs attention), unmuted = info (in use)
     [[ "$mute" == "muted" ]] && printf 'warning' || printf 'info'
 }
@@ -109,8 +111,8 @@ plugin_get_icon() {
 # =============================================================================
 
 _detect_macos_status() {
-    local powerkit_mic="${POWERKIT_ROOT}/bin/powerkit-microphone"
-    [[ ! -x "$powerkit_mic" ]] && return 1
+    local powerkit_mic
+    powerkit_mic=$(binary_get_path "powerkit-microphone") || return 1
 
     local output
     output=$("$powerkit_mic" 2>/dev/null) || return 1
@@ -142,13 +144,17 @@ _detect_linux_mute() {
         default_source=$(pactl get-default-source 2>/dev/null)
         if [[ -n "$default_source" ]]; then
             mute_status=$(pactl get-source-mute "$default_source" 2>/dev/null | grep -o "yes\|no")
-            [[ "$mute_status" == "yes" ]] && { echo "muted"; return; }
+            [[ "$mute_status" == "yes" ]] && {
+                echo "muted"; return
+            }
         fi
     fi
 
     # Method 2: ALSA via amixer
     if has_cmd amixer; then
-        amixer get Capture 2>/dev/null | grep -q "\[off\]" && { echo "muted"; return; }
+        amixer get Capture 2>/dev/null | grep -q "\[off\]" && {
+            echo "muted"; return
+        }
     fi
 
     echo "unmuted"
@@ -166,11 +172,13 @@ _detect_linux_usage() {
             # Filter out system processes and monitors
             local recording_apps
             recording_apps=$(echo "$source_outputs" | grep -E "(application\.name|State:)" |
-                            grep -B1 -E "State: (RUNNING|CORKED)" |
-                            grep "application\.name" |
-                            grep -viE "(PulseAudio|PipeWire|monitor|volume|meter)")
+                grep -B1 -E "State: (RUNNING|CORKED)" |
+                grep "application\.name" |
+                grep -viE "(PulseAudio|PipeWire|monitor|volume|meter)")
 
-            [[ -n "$recording_apps" ]] && { echo "active"; return; }
+            [[ -n "$recording_apps" ]] && {
+                echo "active"; return
+            }
         fi
     fi
 
@@ -179,9 +187,11 @@ _detect_linux_usage() {
         local active_capture
         # Look for actual recording processes (not audio daemons)
         active_capture=$(lsof /dev/snd/pcmC*D*c 2>/dev/null |
-                        grep -vE "(pipewire|wireplumb|pulseaudio|systemd)" |
-                        tail -n +2 | wc -l)
-        [[ "${active_capture:-0}" -gt 0 ]] && { echo "active"; return; }
+            grep -vE "(pipewire|wireplumb|pulseaudio|systemd)" |
+            tail -n +2 | wc -l)
+        [[ "${active_capture:-0}" -gt 0 ]] && {
+            echo "active"; return
+        }
     fi
 
     echo "inactive"
@@ -195,7 +205,9 @@ _detect_linux_volume() {
         if [[ -n "$default_source" ]]; then
             volume_str=$(pactl get-source-volume "$default_source" 2>/dev/null | grep -oE '[0-9]+%' | head -1)
             volume_str="${volume_str%\%}"
-            [[ -n "$volume_str" ]] && { echo "$volume_str"; return; }
+            [[ -n "$volume_str" ]] && {
+                echo "$volume_str"; return
+            }
         fi
     fi
 
@@ -204,7 +216,9 @@ _detect_linux_volume() {
         local vol
         vol=$(amixer get Capture 2>/dev/null | grep -oE '[0-9]+%' | head -1)
         vol="${vol%\%}"
-        [[ -n "$vol" ]] && { echo "$vol"; return; }
+        [[ -n "$vol" ]] && {
+            echo "$vol"; return
+        }
     fi
 
     echo "0"

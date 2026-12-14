@@ -36,6 +36,7 @@ cycles=100
 side="right"
 quiet=0
 baseline=""
+mode="cached"
 
 # Parse args
 while [[ $# -gt 0 ]]; do
@@ -48,6 +49,10 @@ while [[ $# -gt 0 ]]; do
         side="$2"
         shift 2
         ;;
+    --mode)
+        mode="$2"
+        shift 2
+        ;;
     --quiet)
         quiet=1
         shift
@@ -58,13 +63,15 @@ while [[ $# -gt 0 ]]; do
         ;;
     -h | --help)
         cat <<'EOF'
-Usage: tests/benchmark_render.sh [--cycles N] [--side left|right] [--quiet] [--baseline FILE]
+Usage: tests/benchmark_render.sh [--cycles N] [--side left|right] [--mode cached|compose] [--quiet] [--baseline FILE]
 
-Measures powerkit-render wall-clock time over N cycles.
+Measures render wall-clock time over N cycles. A failed render fails the run.
 
 Options:
   --cycles N        Number of render invocations (default 100)
   --side S          Render side: right | left (default right)
+  --mode M          cached: powerkit-render answering from its cache (default)
+                    compose: full plugin render, bypassing the output cache
   --quiet           Print only the summary line (mean, median, p95)
   --baseline FILE   Compare against a baseline mean (ms) and report delta
 EOF
@@ -92,18 +99,48 @@ if ((quiet == 0)); then
     printf '\n'
 fi
 
+fail() {
+    printf 'benchmark_render: %s\n' "$1" >&2
+    exit 1
+}
+
+[[ "$mode" == "cached" || "$mode" == "compose" ]] || fail "unknown mode: $mode"
+
+render_once() {
+    if [[ "$mode" == "cached" ]]; then
+        "$POWERKIT_ROOT/bin/powerkit-render" "$side"
+        return
+    fi
+    bash -c '
+        . "$1/src/core/bootstrap.sh"
+        load_powerkit_theme
+        . "$1/src/renderer/segment_builder.sh"
+        reset_all_cycle_caches
+        render_plugins "$2"
+    ' _ "$POWERKIT_ROOT" "$side"
+}
+
 # Measure cycles via EPOCHREALTIME (microsecond precision; bash 5.0+).
 declare -a timings_ms=()
 
-# Warmup: 3 invocations to amortize first-run cost (cache prime).
-for _ in 1 2 3; do
-    "$POWERKIT_ROOT/bin/powerkit-render" "$side" >/dev/null 2>&1 || true
-done
+# Warmup. cached: wait for the background render, so the cycles time the cache
+# path and not the loading placeholder.
+if [[ "$mode" == "cached" ]]; then
+    deadline=$((EPOCHSECONDS + 30))
+    while :; do
+        out=$(render_once 2>/dev/null) || fail "render failed during warmup"
+        [[ "$out" == *" Loading"* ]] || break
+        ((EPOCHSECONDS < deadline)) || fail "render cache never filled"
+        sleep 0.2
+    done
+else
+    render_once >/dev/null 2>&1 || fail "render failed during warmup"
+fi
 
 start_epoch=$EPOCHSECONDS
 for ((i = 0; i < cycles; i++)); do
     t0=$EPOCHREALTIME
-    "$POWERKIT_ROOT/bin/powerkit-render" "$side" >/dev/null 2>&1 || true
+    render_once >/dev/null 2>&1 || fail "render failed in cycle $i"
     t1=$EPOCHREALTIME
     # EPOCHREALTIME is "seconds.microseconds"; convert to integer ms.
     diff_s=$((${t1%%.*} - ${t0%%.*}))
@@ -165,7 +202,7 @@ if ((quiet == 0)); then
     printf '\n'
 fi
 
-summary_line="mean=${mean_ms}ms median=${median_ms}ms p95=${p95_ms}ms cycles=${cycles} side=${side} bash=${BASH_VERSION}"
+summary_line="mean=${mean_ms}ms median=${median_ms}ms p95=${p95_ms}ms cycles=${cycles} side=${side} mode=${mode} bash=${BASH_VERSION}"
 
 # Baseline comparison (optional).
 if [[ -n "$baseline" && -f "$baseline" ]]; then

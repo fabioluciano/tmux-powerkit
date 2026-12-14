@@ -42,11 +42,54 @@ _binary_runtime_init() {
 # Internal Functions
 # =============================================================================
 
+# User-writable directory for on-demand downloaded binaries (package root may be read-only, e.g. Nix)
+_binary_data_dir() {
+    printf '%s/tmux-powerkit/bin' "${XDG_DATA_HOME:-$HOME/.local/share}"
+}
+
+# Compute lowercase SHA-256 hex digest of a file
+_binary_sha256() {
+    local file="$1"
+    if command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file" 2>/dev/null | awk '{print tolower($1)}'
+    elif command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file" 2>/dev/null | awk '{print tolower($1)}'
+    else
+        return 1
+    fi
+}
+
+# Resolve executable path for a native binary: packaged -> PATH -> user data dir
+# Usage: binary_get_path "binary_name"
+binary_get_path() {
+    local binary="$1"
+    [[ -n "$binary" && "$binary" != */* ]] || return 1
+
+    if [[ -x "${_BINARY_DIR}/${binary}" ]]; then
+        printf '%s\n' "${_BINARY_DIR}/${binary}"
+        return 0
+    fi
+
+    local path_bin
+    if path_bin=$(type -P "$binary") && [[ -x "$path_bin" ]]; then
+        printf '%s\n' "$path_bin"
+        return 0
+    fi
+
+    local data_bin
+    data_bin="$(_binary_data_dir)/${binary}"
+    if [[ -x "$data_bin" ]]; then
+        printf '%s\n' "$data_bin"
+        return 0
+    fi
+
+    return 1
+}
+
 # Check if binary exists and is executable
 # Usage: binary_exists "binary_name"
 binary_exists() {
-    local binary="$1"
-    [[ -x "${_BINARY_DIR}/${binary}" ]]
+    binary_get_path "$1" >/dev/null
 }
 
 # Get architecture suffix for downloads
@@ -75,7 +118,8 @@ _get_powerkit_version() {
 
     # Fetch from GitHub API with proper timeout to avoid hangs
     local version
-    version=$(curl -fsSL --connect-timeout 5 --max-time 10 \
+    version=$(curl -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 5 --max-time 10 \
         "https://api.github.com/repos/${POWERKIT_GITHUB_REPO}/releases/latest" 2>/dev/null |
         grep '"tag_name"' | head -1 | sed 's/.*"v\([^"]*\)".*/\1/')
 
@@ -89,20 +133,23 @@ _get_powerkit_version() {
 }
 
 # Get download URL for binary
-# Usage: binary_get_download_url "binary_name"
+# Usage: binary_get_download_url "binary_name" [version] [arch_suffix]
 binary_get_download_url() {
     local binary="$1"
-    local version arch_suffix
-    version=$(_get_powerkit_version) || return 1
-    arch_suffix=$(binary_get_arch_suffix) || return 1
+    local version="${2:-}"
+    local arch_suffix="${3:-}"
+    [[ -n "$version" ]] || version=$(_get_powerkit_version) || return 1
+    [[ -n "$arch_suffix" ]] || arch_suffix=$(binary_get_arch_suffix) || return 1
     printf 'https://github.com/%s/releases/download/v%s/%s-%s' "$POWERKIT_GITHUB_REPO" "$version" "$binary" "$arch_suffix"
 }
 
 # Get checksum manifest URL for the selected macOS architecture.
+# Usage: binary_get_checksum_url [version] [arch_suffix]
 binary_get_checksum_url() {
-    local version arch_suffix
-    version=$(_get_powerkit_version) || return 1
-    arch_suffix=$(binary_get_arch_suffix) || return 1
+    local version="${1:-}"
+    local arch_suffix="${2:-}"
+    [[ -n "$version" ]] || version=$(_get_powerkit_version) || return 1
+    [[ -n "$arch_suffix" ]] || arch_suffix=$(binary_get_arch_suffix) || return 1
     printf 'https://github.com/%s/releases/download/v%s/SHA256SUMS-%s.txt' "$POWERKIT_GITHUB_REPO" "$version" "$arch_suffix"
 }
 
@@ -214,29 +261,32 @@ EOF
 # Returns: 0 on success, 1 on failure
 binary_download() {
     local binary="$1"
-    local url checksum_url arch_suffix temp_file staged_file final_file
+    [[ -n "$binary" && "$binary" != */* ]] || return 1
 
-    url=$(binary_get_download_url "$binary") || return 1
-    checksum_url=$(binary_get_checksum_url) || return 1
+    local version arch_suffix url checksum_url install_dir final_file
+    local work_dir temp_file checksum_file staged_file=""
+
+    # Pin one release version so binary and checksum manifest cannot skew
+    version=$(_get_powerkit_version) || return 1
     arch_suffix=$(binary_get_arch_suffix) || return 1
-    temp_file=$(mktemp "${TMPDIR:-/tmp}/powerkit-binary.XXXXXX") || {
-        log_error "binary_manager" "Failed to create temp file for ${binary}"
+    url=$(binary_get_download_url "$binary" "$version" "$arch_suffix") || return 1
+    checksum_url=$(binary_get_checksum_url "$version" "$arch_suffix") || return 1
+    install_dir=$(_binary_data_dir)
+    final_file="${install_dir}/${binary}"
+
+    work_dir=$(mktemp -d "${TMPDIR:-/tmp}/powerkit-binary.XXXXXX") || {
+        log_error "binary_manager" "Failed to create temp dir for ${binary}"
         return 1
     }
-    staged_file="${_BINARY_DIR}/${binary}.new.$$"
-    final_file="${_BINARY_DIR}/${binary}"
+    temp_file="${work_dir}/${binary}"
+    checksum_file="${work_dir}/SHA256SUMS"
 
-    # trap guarantees the temp file and the staged .new binary are
-    # removed on every exit path, including signals. The previous code
-    # cleaned $temp_file on each explicit error branch but had no
-    # rollback for the post-mv installation, so a later step failure
-    # could leave a partial binary in $_BINARY_DIR.
-    trap 'rm -f "$temp_file" "$staged_file" 2>/dev/null; trap - RETURN' RETURN
+    trap 'rm -rf "$work_dir" 2>/dev/null; [[ -n "$staged_file" ]] && rm -f "$staged_file" 2>/dev/null; trap - RETURN' RETURN
 
     log_info "binary_manager" "Downloading ${binary} from ${url}"
 
-    # Download using curl (available on macOS)
-    if ! curl -fsSL "$url" -o "$temp_file" 2>/dev/null; then
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 10 --max-time 60 "$url" -o "$temp_file" 2>/dev/null; then
         log_error "binary_manager" "Failed to download ${binary} from ${url}"
         return 1
     fi
@@ -252,42 +302,65 @@ binary_download() {
     fi
 
     # Checksum manifests are release assets and are mandatory for installation.
+    if ! curl -fsSL --proto '=https' --proto-redir '=https' \
+        --connect-timeout 5 --max-time 10 --max-filesize 65536 \
+        "$checksum_url" >"$checksum_file" 2>/dev/null; then
+        log_error "binary_manager" "Failed to download checksum manifest from ${checksum_url}"
+        return 1
+    fi
+
+    local checksum_size
+    checksum_size=$(wc -c <"$checksum_file" 2>/dev/null)
+    checksum_size=${checksum_size//[[:space:]]/}
+    if [[ ! "$checksum_size" =~ ^[0-9]+$ ]] || ((checksum_size == 0 || checksum_size > 65536)); then
+        log_error "binary_manager" "Invalid checksum manifest size for ${binary}"
+        return 1
+    fi
+
     local expected_sha actual_sha
-    expected_sha=$(curl -fsSL --connect-timeout 5 --max-time 10 "$checksum_url" 2>/dev/null | awk -v name="${binary}-${arch_suffix}" '$2 ~ name "$" { print $1; exit }')
-    if [[ ! "$expected_sha" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    expected_sha=$(awk -v name="${binary}-${arch_suffix}" '
+        NF == 2 {
+            file = $2
+            sub(/^\*/, "", file)
+            sub(/^\.\//, "", file)
+            if (file == name) {
+                print tolower($1)
+                exit
+            }
+        }
+    ' "$checksum_file")
+    if [[ ! "$expected_sha" =~ ^[0-9a-f]{64}$ ]]; then
         log_error "binary_manager" "Missing checksum for ${binary} in ${checksum_url}"
         return 1
     fi
 
-    actual_sha=$(shasum -a 256 "$temp_file" 2>/dev/null | awk '{print $1}')
-    if [[ "$actual_sha" != "$expected_sha" ]]; then
+    actual_sha=$(_binary_sha256 "$temp_file")
+    if [[ ! "$actual_sha" =~ ^[0-9a-f]{64}$ || "$actual_sha" != "$expected_sha" ]]; then
         log_error "binary_manager" "Checksum mismatch for ${binary}"
         return 1
     fi
     log_debug "binary_manager" "Checksum verified for ${binary}"
 
-    # Atomic install:
-    # 1. Copy the verified binary to a side-car path (.new.$$) so the
-    #    existing binary stays untouched if anything goes wrong.
-    # 2. mv the side-car over the final path (same filesystem, atomic
-    #    at the inode level on macOS/Linux when both are on the same FS).
-    chmod +x "$temp_file"
-    mkdir -p "$_BINARY_DIR"
-    if ! mv "$temp_file" "$staged_file"; then
+    # Stage inside the writable target directory for an atomic same-FS rename.
+    if ! mkdir -p "$install_dir"; then
+        log_error "binary_manager" "Failed to create binary directory ${install_dir}"
+        return 1
+    fi
+    staged_file=$(mktemp "${install_dir}/.${binary}.new.XXXXXX") || {
+        log_error "binary_manager" "Failed to stage ${binary}"
+        return 1
+    }
+    if ! cp "$temp_file" "$staged_file" || ! chmod 755 "$staged_file"; then
         log_error "binary_manager" "Failed to stage ${binary}"
         return 1
     fi
-    # temp_file is now gone; clear the trap's reference so it does not
-    # try to remove something that no longer exists.
-    temp_file=""
     if ! mv -f "$staged_file" "$final_file"; then
         log_error "binary_manager" "Failed to install ${binary}"
-        # staged_file is still on disk; the RETURN trap will remove it
         return 1
     fi
     staged_file=""
 
-    log_info "binary_manager" "Installed ${binary} to ${_BINARY_DIR}"
+    log_info "binary_manager" "Installed ${binary} to ${install_dir}"
     toast "Binary ${binary} installed successfully" "success"
     return 0
 }

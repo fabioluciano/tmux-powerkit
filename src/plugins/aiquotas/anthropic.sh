@@ -29,18 +29,7 @@ source_guard "aiquotas_anthropic" && return 0
 # exits non-zero only when jq cannot assemble a valid envelope.
 
 _aiquotas_collect_anthropic() {
-    local key="${ANTHROPIC_ADMIN_KEY:-${ANTHROPIC_API_KEY:-}}"
-
-    if [[ -z "$key" ]]; then
-        jq -nc '
-            {schema_version:1, records:[],
-             provider_outcomes:[{provider:"anthropic",source:"official",
-                                  status:"unconfigured",
-                                  error:"ANTHROPIC_ADMIN_KEY not set"}]}
-        '
-        return 0
-    fi
-
+    local official_key="${ANTHROPIC_ADMIN_KEY:-${ANTHROPIC_API_KEY:-}}"
     local usage_base cost_base timeout window bucket max_pages
     usage_base=$(get_option "anthropic_usage_url")
     cost_base=$(get_option "anthropic_cost_url")
@@ -50,12 +39,15 @@ _aiquotas_collect_anthropic() {
     max_pages=$(get_option "max_pages")
 
     if [[ -z "$usage_base" || -z "$cost_base" ]]; then
-        jq -nc '
-            {schema_version:1, records:[],
-             provider_outcomes:[{provider:"anthropic",source:"official",
-                                  status:"unconfigured",
-                                  error:"anthropic usage/cost URL not configured"}]}
-        '
+        _aiquotas_emit_document anthropic unconfigured "anthropic usage/cost URL not configured" '[]'
+        return 0
+    fi
+
+    local usage_key cost_key
+    if ! _aiquotas_resolve_endpoint_auth usage_key anthropic_usage "$usage_base" "$official_key" ||
+        ! _aiquotas_resolve_endpoint_auth cost_key anthropic_cost "$cost_base" "$official_key"; then
+        _aiquotas_emit_document anthropic unconfigured \
+            "ANTHROPIC_ADMIN_KEY not set, or a custom URL lacks https/POWERKIT_AIQUOTAS_ANTHROPIC_{USAGE,COST}_KEY" '[]'
         return 0
     fi
 
@@ -79,180 +71,90 @@ _aiquotas_collect_anthropic() {
     iso_start=$(_aiquotas_iso_start "$window")
     iso_end=$(_aiquotas_iso_end)
 
-    # Build the usage URL with stable param ordering; cursor appended later.
     local usage_url="${usage_base}?starting_at=${iso_start}&ending_at=${iso_end}&bucket_width=${bucket}"
     if [[ -n "$models" ]]; then usage_url+="&models%5B%5D=${models//,/+}"; fi
     if [[ -n "$workspaces" ]]; then usage_url+="&workspace_ids%5B%5D=${workspaces//,/+}"; fi
     if [[ -n "$api_keys" ]]; then usage_url+="&api_key_ids%5B%5D=${api_keys//,/+}"; fi
     if [[ -n "$group_by" ]]; then usage_url+="&group_by%5B%5D=${group_by//,/+}"; fi
 
-    local cost_url="${cost_base}?starting_at=${iso_start}&ending_at=${iso_end}&bucket_width=${bucket}"
+    # The cost report only supports daily buckets, whatever the usage bucket is.
+    local cost_url="${cost_base}?starting_at=${iso_start}&ending_at=${iso_end}&bucket_width=1d"
 
-    # ---- USAGE endpoint (paginated via has_more / next_page) ----
-    local usage_status="ok"
-    local usage_error=""
-    local usage_records_json='[]'
-    local cursor=""
-    local page_count=0
-    while ((page_count < max_pages)); do
-        local page_url="$usage_url"
-        [[ -n "$cursor" ]] && page_url="${page_url}&page=${cursor}"
+    local usage_pages usage_status usage_error cost_pages cost_status cost_error
+    _aiquotas_fetch_pages usage_pages usage_status usage_error \
+        "$usage_url" "$timeout" "$max_pages" "usage" "x-api-key" "$usage_key" \
+        -H "anthropic-version: 2023-06-01" -H "Accept: application/json"
+    _aiquotas_fetch_pages cost_pages cost_status cost_error \
+        "$cost_url" "$timeout" "$max_pages" "cost" "x-api-key" "$cost_key" \
+        -H "anthropic-version: 2023-06-01" -H "Accept: application/json"
 
-        local body status
-        body=$(_aiquotas_http_get_meta_authed \
-            "$page_url" "$timeout" \
-            "x-api-key" "$key" \
-            -H "anthropic-version: 2023-06-01" \
-            -H "Accept: application/json") || {
-            usage_status="unavailable"
-            usage_error="usage fetch transport failure"
-            break
-        }
-        status=$(_aiquotas_last_status)
-        if [[ "$status" != 2* ]]; then
-            usage_status=$(_aiquotas_http_status_to_canonical "$status")
-            usage_error=$(_aiquotas_http_status_error_message "$body" "usage")
-            break
-        fi
+    local usage_records cost_records
+    usage_records=$(jq -c --arg ws "$iso_start" --arg we "$iso_end" '
+        [
+            .[] | (.data // [])[] | (.results // [])[] |
+            ((.cache_creation // null) as $cc |
+             if $cc == null then null
+             else (($cc.ephemeral_5m_input_tokens // 0) + ($cc.ephemeral_1h_input_tokens // 0)) end) as $created |
+            {
+                metric_kind: "token_usage",
+                value: (if (.uncached_input_tokens // null) != null
+                        then ((.uncached_input_tokens // 0)
+                            + (.output_tokens // 0)
+                            + ($created // 0)
+                            + (.cache_read_input_tokens // 0))
+                        else null end),
+                limit: null,
+                remaining: null,
+                unit: "token",
+                currency: null,
+                window_start: $ws,
+                window_end: $we,
+                reset_at: null,
+                source: "official",
+                status: "ok",
+                error: null,
+                dimensions: {model: (.model // null),
+                     input_tokens: (.uncached_input_tokens // null),
+                     cached_input_tokens: (.cache_read_input_tokens // null),
+                     cache_creation_tokens: $created,
+                     output_tokens: (.output_tokens // null),
+                     requests: null,
+                     project: null,
+                     line_item: null,
+                     resource: null}
+            }
+        ]' <<<"$usage_pages" 2>/dev/null) || usage_records='[]'
+    cost_records=$(jq -c --arg ws "$iso_start" --arg we "$iso_end" '
+        [
+            .[] | (.data // [])[] | (.results // [])[] |
+            # Anthropic cost `amount` is a decimal string in cents.
+            (try ((.amount | tonumber) / 100) catch null) as $amount |
+            {
+                metric_kind: "monetary_spend",
+                value: $amount,
+                limit: null,
+                remaining: null,
+                unit: "currency",
+                currency: (.currency // null),
+                window_start: $ws,
+                window_end: $we,
+                reset_at: null,
+                source: "official",
+                status: "ok",
+                error: null,
+                dimensions: {model: (.model // null),
+                     input_tokens: null, cached_input_tokens: null,
+                     cache_creation_tokens: null, output_tokens: null,
+                     requests: null, project: null, line_item: null,
+                     resource: null}
+            }
+        ]' <<<"$cost_pages" 2>/dev/null) || cost_records='[]'
 
-        # Parse the page into token_usage records; concat across pages.
-        local page_records
-        page_records=$(jq -c --arg ws "$iso_start" --arg we "$iso_end" '
-            [
-                (.data // [])[]
-                | (.results // []) as $results |
-                $results[] |
-                {
-                    metric_kind: "token_usage",
-                    value: (if (.input_tokens // null) != null
-                            then ((.input_tokens // 0)
-                                + (.output_tokens // 0)
-                                + (.cache_creation_input_tokens // 0)
-                                + (.cache_read_input_tokens // 0))
-                            else null end),
-                    limit: null,
-                    remaining: null,
-                    unit: "token",
-                    currency: null,
-                    window_start: ($ws // null),
-                    window_end: ($we // null),
-                    reset_at: null,
-                    source: "official",
-                    status: "ok",
-                    error: null,
-                    dimensions: {model: (.model // null),
-                         input_tokens: (.input_tokens // null),
-                         cached_input_tokens: (.cache_read_input_tokens // null),
-                         cache_creation_tokens: (.cache_creation_input_tokens // null),
-                         output_tokens: (.output_tokens // null),
-                         requests: (.requests // null),
-                         project: null,
-                         line_item: null,
-                         resource: null}
-                }
-            ]
-        ' <<<"$body" 2>/dev/null) || page_records="[]"
+    # USAGE is the primary signal: its failure status wins over COST's.
+    local final_status final_error
+    _aiquotas_merge_outcome final_status final_error \
+        "$usage_status" "$usage_error" "$cost_status" "$cost_error"
 
-        usage_records_json=$(jq -c --argjson base "$usage_records_json" --argjson page "$page_records" \
-            '$base + $page' <<<"null")
-
-        local has_more next_page
-        has_more=$(jq -r '.has_more // false' <<<"$body" 2>/dev/null)
-        next_page=$(jq -r '.next_page // ""' <<<"$body" 2>/dev/null)
-        if [[ "$has_more" != "true" || -z "$next_page" ]]; then
-            break
-        fi
-        cursor="$next_page"
-        page_count=$((page_count + 1))
-    done
-
-    # ---- COST endpoint ----
-    local cost_status="ok"
-    local cost_error=""
-    local cost_records_json='[]'
-    local cost_body
-    cost_body=$(_aiquotas_http_get_meta_authed \
-        "$cost_url" "$timeout" \
-        "x-api-key" "$key" \
-        -H "anthropic-version: 2023-06-01" \
-        -H "Accept: application/json") || {
-        cost_status="unavailable"
-        cost_error="cost fetch transport failure"
-        cost_body=""
-    }
-    if [[ -n "$cost_body" ]]; then
-        local cstatus
-        cstatus=$(_aiquotas_last_status)
-        if [[ "$cstatus" != 2* ]]; then
-            cost_status=$(_aiquotas_http_status_to_canonical "$cstatus")
-            cost_error=$(_aiquotas_http_status_error_message "$cost_body" "cost")
-        else
-            cost_records_json=$(jq -c --arg ws "$iso_start" --arg we "$iso_end" '
-                [
-                    (.data // [])[]
-                    | (.results // []) as $results |
-                    $results[] |
-                    # Anthropic cost `amount` is in cents (string). Convert
-                    # deterministically to the monetary unit preserving currency.
-                    (try ( (.amount | tonumber) / 100 )
-                      catch null) as $amount_decimal |
-                    {
-                        metric_kind: "monetary_spend",
-                        value: ($amount_decimal // null),
-                        limit: null,
-                        remaining: null,
-                        unit: "currency",
-                        currency: (.currency // null),
-                        window_start: $ws,
-                        window_end: $we,
-                        reset_at: null,
-                        source: "official",
-                        status: "ok",
-                        error: null,
-                        dimensions: {model: (.model // null),
-                             input_tokens: null, cached_input_tokens: null,
-                             cache_creation_tokens: null, output_tokens: null,
-                             requests: null, project: null, line_item: null,
-                             resource: null}
-                    }
-                ]
-            ' <<<"$cost_body" 2>/dev/null) || cost_records_json="[]"
-        fi
-    fi
-
-    # Aggregate outcome. USAGE is the primary signal: when it surfaces a
-    # specific failure (unauthorized, rate_limited, malformed) the provider
-    # status MUST reflect that, even if COST also failed with a less
-    # specific status (e.g. transport unavailable). Errors are concatenated
-    # so callers see the full picture.
-    local final_status="$usage_status"
-    local final_error="$usage_error"
-    if [[ "$cost_status" != "ok" ]]; then
-        if [[ "$final_status" == "ok" ]]; then
-            final_status="$cost_status"
-            final_error="$cost_error"
-        else
-            final_error="${final_error:+$final_error; }$cost_error"
-        fi
-    fi
-
-    jq -nc \
-        --arg src "official" \
-        --arg st "$final_status" \
-        --arg er "${final_error:-}" \
-        --argjson recs "$(jq -nc --argjson a "$usage_records_json" --argjson b "$cost_records_json" '$a + $b')" \
-        '
-        {
-            schema_version: 1,
-            records: $recs,
-            provider_outcomes: [
-                {
-                    provider: "anthropic",
-                    source:   $src,
-                    status:   $st,
-                    error:    (if $er == "" then null else $er end)
-                }
-            ]
-        }
-        '
+    _aiquotas_emit_document anthropic "$final_status" "$final_error" \
+        "$(jq -nc --argjson a "$usage_records" --argjson b "$cost_records" '$a + $b')"
 }

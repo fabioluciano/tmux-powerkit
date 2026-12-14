@@ -5,6 +5,8 @@ load './helpers/test_helper.bash'
 setup() {
     setup_test_root
     export XDG_CACHE_HOME="$BATS_TEST_TMPDIR/cache"
+    unset TMUX
+    export TMUX_TMPDIR="$BATS_TEST_TMPDIR"
 }
 
 @test "tmux entrypoint loads without a running tmux server" {

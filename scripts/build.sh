@@ -1,4 +1,4 @@
-#!/bin/bash
+#!/usr/bin/env bash
 # =============================================================================
 # PowerKit: Build Script for macOS Native Binaries
 # Description: Build macOS binaries for release (called by semantic-release)
@@ -200,12 +200,7 @@ make clean || true
 
 echo ""
 echo "=== Building for $TARGET_ARCH ==="
-ARCH=$TARGET_ARCH VERSION=$VERSION COMMIT=$COMMIT_SHA BUILD_DATE=$BUILD_DATE make all
-
-echo ""
-echo "=== Making binaries executable ==="
-make install
-
+ARCH="$TARGET_ARCH" VERSION="$VERSION" COMMIT="$COMMIT_SHA" BUILD_DATE="$BUILD_DATE" make install
 echo ""
 echo "=== Verifying builds ==="
 VERIFICATION_FAILED=0
@@ -261,12 +256,11 @@ done
 cd "$DIST_DIR"
 echo ""
 echo "=== Generating checksums ==="
-shasum -a 256 ./*-${SUFFIX} >"SHA256SUMS-${SUFFIX}.txt"
+shasum -a 256 ./powerkit-*-"${SUFFIX}" >"SHA256SUMS-${SUFFIX}.txt"
 
 # Also generate per-binary .sha256 sidecars for the downloader
-for file in ./*-${SUFFIX}; do
+for file in ./powerkit-*-"${SUFFIX}"; do
     [[ ! -f "$file" ]] && continue
-    [[ "$file" == *.txt ]] && continue
     shasum -a 256 "$file" | awk '{print $1}' >"${file}.sha256"
     echo "✓ Checksum: ${file}.sha256"
 done
@@ -290,8 +284,8 @@ Xcode Version:    $(xcodebuild -version 2>/dev/null | head -n 1 | cut -d' ' -f2 
 Clang Version:    $(clang --version 2>/dev/null | head -n 1 | sed 's/.*version //' | cut -d' ' -f1 || echo "N/A")
 
 Binaries Included:
-$(for file in *-"${SUFFIX}"; do
-    [[ -f "$file" && "$file" != *.txt ]] || continue
+$(for file in powerkit-*-"${SUFFIX}"; do
+    [[ -f "$file" ]] || continue
     size=$(du -h "$file" | cut -f1)
     echo "  - $file ($size)"
 done)

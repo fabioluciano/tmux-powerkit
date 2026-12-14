@@ -147,8 +147,8 @@ declare -A _PLAYER_ICONS=(
 
 # macOS: Native binary using ScriptingBridge for Spotify/Music
 _get_nowplaying_macos() {
-    local binary="${POWERKIT_ROOT}/bin/powerkit-nowplaying"
-    [[ -x "$binary" ]] || return 1
+    local binary
+    binary=$(binary_get_path "powerkit-nowplaying") || return 1
 
     # Forward the app_priority option to the binary so the operator
     # can pin a preferred player when several are running. The binary

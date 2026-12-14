@@ -136,17 +136,23 @@ _get_plugin_option_description() {
     local option="$1"
     local suffix="${option##*_}"
     case "$suffix" in
-        icon|icon_*) echo "Icon/emoji" ;;
-        color) echo "Color name" ;;
-        format) echo "Display format" ;;
-        threshold) echo "Threshold value" ;;
-        ttl) echo "Cache time-to-live (seconds)" ;;
-        key) echo "Keybinding" ;;
-        width|height) echo "Popup dimension" ;;
-        length) echo "Max length" ;;
-        separator) echo "Text separator" ;;
-        *) echo "Plugin option" ;;
+    icon | icon_*) echo "Icon/emoji" ;;
+    color) echo "Color name" ;;
+    format) echo "Display format" ;;
+    threshold) echo "Threshold value" ;;
+    ttl) echo "Cache time-to-live (seconds)" ;;
+    key) echo "Keybinding" ;;
+    width | height) echo "Popup dimension" ;;
+    length) echo "Max length" ;;
+    separator) echo "Text separator" ;;
+    *) echo "Plugin option" ;;
     esac
+}
+
+_is_sensitive_option() {
+    local lower="${1,,}"
+    [[ "$lower" == *keybinding* ]] && return 1
+    [[ "$lower" =~ (^|[_-])(token|secret|password|passwd|api[_-]?key|access[_-]?key|private[_-]?key|auth[_-]?token|auth[_-]?key|credentials?|bearer)([_-]|$) ]]
 }
 
 _print_option() {
@@ -159,7 +165,7 @@ _print_option() {
         metadata=$(_get_option_metadata "$option")
         if [[ -n "$metadata" ]]; then
             local meta_type meta_default meta_desc
-            IFS='|' read -r meta_type meta_default meta_desc <<< "$metadata"
+            IFS='|' read -r meta_type meta_default meta_desc <<<"$metadata"
             [[ -z "$default" ]] && default="$meta_default"
             [[ -z "$description" || "$description" == "Plugin option" ]] && description="$meta_desc"
             [[ -z "$possible" && -n "$meta_type" ]] && possible="($meta_type)"
@@ -182,7 +188,15 @@ _print_option() {
     fi
 
     printf "${GREEN}%-45s${RESET}" "$option"
-    if [[ -n "$current" && "$current" != "$default" ]]; then
+    if _is_sensitive_option "$option"; then
+        if [[ -n "$current" ]]; then
+            echo -e " ${YELLOW}= (configured)${RESET}"
+        elif [[ -n "$default" ]]; then
+            echo -e " ${DIM}= (configured)${RESET}"
+        else
+            echo -e " ${DIM}(not set)${RESET}"
+        fi
+    elif [[ -n "$current" && "$current" != "$default" ]]; then
         echo -e " ${YELLOW}= $current${RESET} ${DIM}(default: ${default:-<empty>})${RESET}"
     elif [[ -n "$default" ]]; then
         echo -e " ${DIM}= $default${RESET}"
@@ -195,10 +209,16 @@ _print_option() {
 
 _print_tpm_option() {
     local option="$1"
-    # Use pre-loaded cache instead of calling tmux for each option
-    local current="${_TMUX_OPTIONS_CACHE[$option]:-}"
+    local current
+    current=$(get_tmux_option "$option" "")
     printf "${GREEN}%-45s${RESET}" "$option"
-    [[ -n "$current" ]] && echo -e " ${YELLOW}= $current${RESET}" || echo -e " ${DIM}(not set)${RESET}"
+    if [[ -z "$current" ]]; then
+        echo -e " ${DIM}(not set)${RESET}"
+    elif _is_sensitive_option "$option"; then
+        echo -e " ${YELLOW}= (configured)${RESET}"
+    else
+        echo -e " ${YELLOW}= $current${RESET}"
+    fi
 }
 
 # Cache for option metadata
@@ -272,7 +292,8 @@ _discover_plugin_options() {
 }
 
 _scan_tpm_plugin_options() {
-    local plugin_dir="$1" plugin_name; plugin_name=$(basename "$plugin_dir")
+    local plugin_dir="$1" plugin_name
+    plugin_name=$(basename "$plugin_dir")
     [[ "$plugin_name" == "tpm" || "$plugin_name" == "tmux-powerkit" ]] && return
 
     local -a options=()
@@ -304,7 +325,7 @@ _display_options() {
 
     _print_section "Theme Core Options" "$MAGENTA"
     for opt in "${THEME_OPTIONS[@]}"; do
-        IFS='|' read -r option default possible description <<< "$opt"
+        IFS='|' read -r option default possible description <<<"$opt"
         [[ -z "$filter" || "$option" == *"$filter"* || "$description" == *"$filter"* ]] && _print_option "$option" "$default" "$possible" "$description"
     done
 
@@ -314,7 +335,7 @@ _display_options() {
 
     # Convert to array for faster iteration
     local -a options_array
-    mapfile -t options_array <<< "$discovered_options"
+    mapfile -t options_array <<<"$discovered_options"
 
     local -A grouped_options=()
     for option in "${options_array[@]}"; do
@@ -333,7 +354,10 @@ _display_options() {
         display_name="${display_name^}"
         for option in ${grouped_options[$plugin_name]}; do
             [[ -z "$filter" || "$option" == *"$filter"* ]] && {
-                [[ "$has_visible" == "false" ]] && { _print_section "Plugin: ${display_name}" "$MAGENTA"; has_visible=true; }
+                [[ "$has_visible" == "false" ]] && {
+                    _print_section "Plugin: ${display_name}" "$MAGENTA"
+                    has_visible=true
+                }
                 _print_option "$option" "" "" "Plugin option" || true
             }
         done
@@ -364,19 +388,19 @@ helper_main() {
     local action="${1:-view}"
 
     case "$action" in
-        view|"")
-            shift 2>/dev/null || true
-            _display_options "${1:-}" | helper_pager
-            ;;
-        all)
-            # Include other TPM plugins (slower)
-            shift 2>/dev/null || true
-            _INCLUDE_TPM_PLUGINS=1 _display_options "${1:-}" | helper_pager
-            ;;
-        *)
-            # Treat unknown action as filter
-            _display_options "$action" | helper_pager
-            ;;
+    view | "")
+        shift 2>/dev/null || true
+        _display_options "${1:-}" | helper_pager
+        ;;
+    all)
+        # Include other TPM plugins (slower)
+        shift 2>/dev/null || true
+        _INCLUDE_TPM_PLUGINS=1 _display_options "${1:-}" | helper_pager
+        ;;
+    *)
+        # Treat unknown action as filter
+        _display_options "$action" | helper_pager
+        ;;
     esac
 }
 

@@ -5,13 +5,13 @@
       "object": "bucket",
       "start_time": 1752249600,
       "end_time": 1752336000,
-      "result": [
+      "results": [
         {
           "object": "organization.usage.completions.result",
           "input_tokens": 600,
           "output_tokens": 400,
-          "num_requests": 3,
-          "cached_tokens": 100
+          "num_model_requests": 3,
+          "input_cached_tokens": 100
         }
       ]
     }

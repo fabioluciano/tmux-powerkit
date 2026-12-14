@@ -276,4 +276,5 @@ setup() {
     ' _ "$POWERKIT_ROOT"
     assert_success
     assert_output --partial "powerkit-render"
+    assert_output --partial 'right #{pane_id})'
 }

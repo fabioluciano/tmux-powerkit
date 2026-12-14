@@ -104,18 +104,8 @@ _aiquotas_claudecode_token() {
 # when jq cannot assemble the envelope at all.
 #
 _aiquotas_collect_claudecode() {
-    local token
-    token=$(_aiquotas_claudecode_token)
-
-    if [[ -z "$token" ]]; then
-        jq -nc '
-            {schema_version:1, records:[],
-             provider_outcomes:[{provider:"claudecode",source:"official",
-                                 status:"unconfigured",
-                                 error:"no Claude OAuth token: set CLAUDE_CODE_OAUTH_TOKEN or log in with Claude Code"}]}
-        '
-        return 0
-    fi
+    local official_token token
+    official_token=$(_aiquotas_claudecode_token)
 
     local url timeout body status
     url=$(get_option "claudecode_usage_url")
@@ -132,15 +122,24 @@ _aiquotas_collect_claudecode() {
         return 0
     fi
 
+    if ! _aiquotas_resolve_endpoint_auth token claudecode_usage "$url" "$official_token"; then
+        jq -nc '
+            {schema_version:1, records:[],
+             provider_outcomes:[{provider:"claudecode",source:"official",
+                                 status:"unconfigured",
+                                 error:"no Claude OAuth token: set CLAUDE_CODE_OAUTH_TOKEN or log in with Claude Code; a custom URL also needs https and POWERKIT_AIQUOTAS_CLAUDECODE_USAGE_KEY"}]}
+        '
+        return 0
+    fi
+
     # The credential travels via stdin so it never appears in argv.
-    body=$(_aiquotas_http_get_meta_authed \
+    _aiquotas_http_get_meta_authed body status \
         "$url" "$timeout" \
         "Authorization" "Bearer $token" \
         -H "Content-Type: application/json" \
-        -H "Accept: application/json") || body=""
-    status=$(_aiquotas_last_status)
+        -H "Accept: application/json" || status=000
 
-    if [[ -z "$body" ]]; then
+    if [[ "$status" == "000" ]]; then
         jq -nc '
             {schema_version:1, records:[],
              provider_outcomes:[{provider:"claudecode",source:"official",

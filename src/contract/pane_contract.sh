@@ -145,12 +145,17 @@ pane_flash_trigger() {
     local delay_s
     delay_s=$(echo "scale=3; $duration_ms / 1000" | bc 2>/dev/null || echo "0.1")
 
-    # Apply flash effect
-    tmux set -w window-active-style "bg=$resolved_color"
-
-    # Schedule reset
-    (sleep "$delay_s" && tmux set -w window-active-style '') &
-    disown 2>/dev/null || true
+    local window previous
+    window=$(tmux display-message -p '#{window_id}' 2>/dev/null) || return 0
+    [[ "$window" =~ ^@[0-9]+$ ]] || return 0
+    previous=$(tmux show-options -wqv -t "$window" window-active-style)
+    tmux set-option -w -t "$window" window-active-style "bg=$resolved_color" || return
+    sleep "$delay_s"
+    if [[ -n "$previous" ]]; then
+        tmux set-option -wq -t "$window" window-active-style "$previous"
+    else
+        tmux set-option -wqu -t "$window" window-active-style
+    fi
 }
 
 # Check if pane flash is enabled
@@ -188,7 +193,9 @@ pane_flash_disable() {
 # the color is stored unresolved and evaluated via `tmux display-message -p`
 # each time the hook fires.
 pane_flash_setup() {
-    pane_flash_is_enabled || return 0
+    pane_flash_is_enabled || {
+        _pane_flash_teardown; return 0
+    }
 
     local color duration_ms
     color=$(get_tmux_option "@powerkit_pane_flash_color" "${POWERKIT_DEFAULT_PANE_FLASH_COLOR:-info-base}")
@@ -212,14 +219,16 @@ pane_flash_setup() {
     hook_cmd="run-shell '"
     hook_cmd+='color=$(tmux show-option -gqv @_powerkit_pane_flash_resolved); '
     hook_cmd+='delay=$(tmux show-option -gqv @_powerkit_pane_flash_delay); '
-    hook_cmd+='case "$color" in *\#\{*) color=$(tmux display-message -p "$color");; esac; '
-    hook_cmd+='tmux set -w window-active-style "bg=$color"; '
+    hook_cmd+='window="#{window_id}"; '
+    hook_cmd+='case "$color" in *\#\{*) color=$(tmux display-message -p -t "$window" "$color");; esac; '
+    hook_cmd+='previous=$(tmux show-options -wqv -t "$window" window-active-style); '
+    hook_cmd+='tmux set-option -w -t "$window" window-active-style "bg=$color" || exit; '
     hook_cmd+='sleep "$delay"; '
-    hook_cmd+='tmux set -w window-active-style ""'
+    hook_cmd+='if [ -n "$previous" ]; then tmux set-option -wq -t "$window" window-active-style "$previous"; else tmux set-option -wqu -t "$window" window-active-style; fi'
     hook_cmd+="'"
 
     # Register the hook
-    tmux set-hook -g after-select-pane "$hook_cmd" 2>/dev/null || {
+    tmux set-hook -g 'after-select-pane[7342]' "$hook_cmd" 2>/dev/null || {
         log_error "pane" "Failed to setup pane flash hook"
         return 1
     }
@@ -231,12 +240,10 @@ pane_flash_setup() {
 # Internal: Teardown the flash hook
 # Usage: _pane_flash_teardown
 _pane_flash_teardown() {
-    tmux set-hook -gu after-select-pane 2>/dev/null || true
+    tmux set-hook -gu 'after-select-pane[7342]' 2>/dev/null || true
     # Clean up internal options
     tmux set-option -gu "@_powerkit_pane_flash_resolved" 2>/dev/null || true
     tmux set-option -gu "@_powerkit_pane_flash_delay" 2>/dev/null || true
-    # Reset any lingering style
-    tmux set -w window-active-style '' 2>/dev/null || true
     log_debug "pane" "Pane flash hook removed"
 }
 
