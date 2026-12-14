@@ -1,13 +1,15 @@
-# Live tennis snapshots
+# Live tennis
 
-The `livetennis` plugin shows the first live match in a shared snapshot.
-It includes the players, set scores and snapshot time in UTC.
-The current tiebreak is labeled when the API reports one.
-Missing scores stay unknown. An optional player name filter selects a match locally.
+`livetennis` shows the first live match from the Live Tennis API, with player names and the game score.
+It shows the tiebreak and the current points when the API reports them.
+A missing score is shown as `score unavailable`.
+The player name filter runs locally and ignores letter case (ASCII letters only).
 
-Install Python 3.8 or later and jq. Both Linux and macOS use the same helper.
-Set `LIVETENNIS_API_KEY` in the environment before starting the tmux server.
-For a new server, Bash can read the credential without adding it to shell history:
+## Setup
+
+Install `curl` and `jq`. The plugin works on Linux and macOS.
+
+Export `LIVETENNIS_API_KEY` before you start the tmux server. To keep the key out of your shell history:
 
 ```bash
 read -rs -p 'Live Tennis API key: ' LIVETENNIS_API_KEY
@@ -15,36 +17,34 @@ export LIVETENNIS_API_KEY
 tmux
 ```
 
-An existing tmux server must receive that environment variable before the plugin can use it.
-The plugin does not put the credential in command arguments or its cache.
+A tmux server that is already running must receive that variable before the plugin can use it.
+The plugin sends the key only in the request header, through curl's stdin.
+The key never appears in command arguments, and it is replaced with `[redacted]` if the API echoes it back.
 
 Add `livetennis` to your configured plugins:
 
 ```tmux
 set -g @powerkit_plugins "livetennis,datetime"
 set -g @powerkit_plugin_livetennis_player ""
-set -g @powerkit_plugin_livetennis_cache_ttl "60"
+set -g @powerkit_plugin_livetennis_cache_ttl "900"
 ```
 
-The `player` option matches either player's name without case sensitivity.
-It does not make another API request.
-The `cache_ttl` option controls how often PowerKit rereads the snapshot.
-Changing it cannot shorten the API request limit.
+- `player`: shows the first live match whose player name contains this text. It does not make an extra API request.
+- `cache_ttl`: the minimum number of seconds between API requests. The default, 900, makes at most 96 requests a day, which stays inside the free plan's 100.
 
 ## Request limits and freshness
 
-The plugin uses `GET /matches?status=live&limit=200` with the `X-API-Key` header.
-That endpoint works on the free plan.
-All instances sharing the state directory reserve requests at least 900 seconds apart.
-Failures and process restarts count. This allows at most 96 attempts per day, below the free plan's 100.
-Other applications using the same account consume its remaining allowance.
+The plugin calls `GET /matches?status=live&limit=200` over HTTPS with the `X-API-Key` header. It refuses redirects.
+It uses the PowerKit cache, like the other plugins:
 
-Snapshot time stays visible. A failed refresh retains the previous snapshot and marks it stale.
-A successful empty result says there are no live matches.
-Only the first page is fetched. A partial result is labeled, so a missing player can also be outside that page.
+- A failed or malformed response keeps the last good data, shown with stale (darker) colors.
+- A successful empty response shows `No live matches`.
+- A page that the API reports as incomplete is labeled `(partial)` and gets warning health.
 
-Reservations and snapshots live in `${XDG_STATE_HOME:-~/.local/state}/tmux-powerkit/livetennis`.
-PowerKit's display cache clear does not remove them.
-A damaged reservation prevents new requests. Keep this state directory when restarting or updating PowerKit.
+Every request counts against your plan. These actions can use more requests than `cache_ttl` suggests:
 
-The payload fields and free endpoint are described in the [API specification](https://docs.livetennisapi.com/openapi.yaml).
+- Clearing the PowerKit cache (`prefix + C-d`).
+- Several tmux servers running at the same time.
+- Other applications that use the same API key.
+
+Field names are listed in the [API specification](https://docs.livetennisapi.com/openapi.yaml).
