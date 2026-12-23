@@ -67,6 +67,7 @@ declare -A COIN_IDS=(
     ["ATOM"]="cosmos"
     ["BNB"]="binancecoin"
     ["USDT"]="tether"
+    ["XNO"]="nano"
 )
 
 # Coin symbols for display
