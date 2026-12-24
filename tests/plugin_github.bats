@@ -301,11 +301,11 @@ setup() {
     run bash -c '
         source "$1/src/core/bootstrap.sh"
         source "$1/src/plugins/github.sh"
-        _actions_default_branch_key "owner/re.po"
-        _actions_default_branch_key "owner/re_po"
+        _actions_default_branch_key "owner/re.po"; echo
+        _actions_default_branch_key "owner/re_po"; echo
     ' _ "$POWERKIT_ROOT"
     assert_success
-    assert_line "github_repo_default_branch_6f776e65722f7265706f"
+    assert_line "github_repo_default_branch_6f776e65722f72652e706f"
     assert_line "github_repo_default_branch_6f776e65722f72655f706f"
     refute_output --partial "/"
 }
@@ -890,7 +890,7 @@ popup_run() {
 }
 
 @test "github actions popup: untrusted run fields cannot run commands or open non-https urls" {
-    popup_runs '[{id: 42, repo: "o/r", workflow: "CI $(touch " + $tmp + "/pwn)", workflow_id: 10, branch: "; touch " + $tmp + "/pwn", event: "push", conclusion: "failure", url: "file:///etc/passwd", updated_at: $ts, created_at: $ts}, {id: "abc", repo: "o/r", workflow: "bad", workflow_id: 11, branch: "main", event: "push", conclusion: "failure", url: "https://x/1", updated_at: $ts, created_at: $ts}]'
+    popup_runs '[{id: 42, repo: "o/r", workflow: ("CI $(touch " + $tmp + "/pwn)"), workflow_id: 10, branch: ("; touch " + $tmp + "/pwn"), event: "push", conclusion: "failure", url: "file:///etc/passwd", updated_at: $ts, created_at: $ts}, {id: "abc", repo: "o/r", workflow: "bad", workflow_id: 11, branch: "main", event: "push", conclusion: "failure", url: "https://x/1", updated_at: $ts, created_at: $ts}]'
     export FAKE_ACTION=open GH_RC=1
     popup_run 'main && echo "rc=0" || echo "rc=$?"
         echo "open=[$(cat "$OPEN_LOG")] rows=$(wc -l <"$FZF_STDIN" | tr -d " ")"'

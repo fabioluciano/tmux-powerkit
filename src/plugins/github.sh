@@ -163,7 +163,7 @@ _normalize_notification_mode() {
 
 # Cache key holding a repo's default branch; hex keeps distinct repos on distinct keys.
 _actions_default_branch_key() {
-    printf 'github_repo_default_branch_%s' "$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')"
+    printf 'github_repo_default_branch_%s' "$(printf '%s' "$1" | od -An -tx1 -v | tr -d ' \n')"
 }
 
 # API boundary: workflow-runs response on stdin -> JSON array of run records
