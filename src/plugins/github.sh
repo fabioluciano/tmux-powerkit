@@ -511,12 +511,16 @@ _get_github_info() {
 # -----------------------------------------------------------------------------
 
 _actions_default_branch() {
-    local key branch
+    local key branch cacheable=1
     key=$(_actions_default_branch_key "$1/$2")
-    cache_get "$key" "$GITHUB_ACTIONS_DEFAULT_BRANCH_TTL" && return 0
+    # A key over 240 bytes can exceed the file name limit with the temporary write suffix.
+    ((${#key} <= 240)) || cacheable=0
+    if ((cacheable)); then
+        cache_get "$key" "$GITHUB_ACTIONS_DEFAULT_BRANCH_TTL" && return 0
+    fi
     branch=$(_make_github_api_call "$GITHUB_API/repos/$1/$2" |
         jq -er '.default_branch | select(type == "string" and length > 0)') || return 1
-    cache_set "$key" "$branch"
+    ((cacheable)) && cache_set "$key" "$branch"
     printf '%s' "$branch"
 }
 
@@ -584,25 +588,19 @@ _actions_notify() {
 }
 
 _actions_process_alerts() {
-    local runs="$1" mode="$2" id repo workflow branch message
-    local -A active=() notified=() muted=()
-    _actions_load_ids active "$GITHUB_ACTIONS_NOTIFIED_KEY"
+    local runs="$1" mode="$2" id repo workflow branch
+    local -A notified=() muted=()
+    _actions_load_ids notified "$GITHUB_ACTIONS_NOTIFIED_KEY"
     _actions_load_ids muted "$GITHUB_ACTIONS_MUTED_KEY"
     while IFS=$'\034' read -r id repo workflow branch; do
         [[ "$id" =~ ^[0-9]+$ ]] || continue
         [[ -n "${muted[$id]+x}" ]] && continue
+        [[ -n "${notified[$id]+x}" ]] && continue
         notified["$id"]=1
-        [[ -n "${active[$id]+x}" ]] && continue
         _actions_notify "$mode" "GitHub Actions failed: $repo / $workflow ($branch)"
     done < <(jq -r '.[] | [.id, .repo, .workflow, .branch] | map(if type == "string" then gsub("[[:cntrl:]]"; " ") else tostring end) | join("\u001c")' <<<"$runs")
-
-    local -A next_notified=() next_muted=()
-    while IFS= read -r id; do
-        [[ -n "$id" && -n "${notified[$id]+x}" ]] && next_notified["$id"]=1
-        [[ -n "$id" && -n "${muted[$id]+x}" ]] && next_muted["$id"]=1
-    done < <(jq -r '.[].id | tostring' <<<"$runs")
-    _actions_save_ids next_notified "$GITHUB_ACTIONS_NOTIFIED_KEY"
-    _actions_save_ids next_muted "$GITHUB_ACTIONS_MUTED_KEY"
+    _actions_save_ids notified "$GITHUB_ACTIONS_NOTIFIED_KEY"
+    _actions_save_ids muted "$GITHUB_ACTIONS_MUTED_KEY"
 }
 
 _actions_unmuted_count() {
@@ -621,6 +619,12 @@ _set_actions_data() {
     plugin_data_set "actions_error" "$3"
 }
 
+# Actions is off or misconfigured: drop cached runs so the popup matches the segment.
+_actions_reset() {
+    cache_clear "$GITHUB_ACTIONS_RUNS_KEY"
+    _set_actions_data "$1" "[]" "$2"
+}
+
 # Collect active Actions failures for every configured repo into plugin data
 # (actions_runs_json, actions_failures, actions_error, actions_outcome) and the
 # shared runs cache. Returns 1 only when every repo request failed; then the
@@ -630,19 +634,19 @@ _get_github_actions_info() {
     repos_csv=$(get_option "repos")
 
     [[ "$(get_option "actions_enabled")" == "true" ]] || {
-        _set_actions_data disabled "[]" 0; return 0
+        _actions_reset disabled 0; return 0
     }
     [[ -n "$repos_csv" ]] || {
-        _set_actions_data no_repos "[]" 0; return 0
+        _actions_reset no_repos 0; return 0
     }
     has_cmd jq || {
-        _set_actions_data no_jq "[]" 1; return 0
+        _actions_reset no_jq 1; return 0
     }
 
     local branches events events_json
     if ! branches=$(_parse_actions_branches "$(get_option "actions_branches")") ||
         ! events=$(_parse_actions_events "$(get_option "actions_events")"); then
-        _set_actions_data bad_config "[]" 1
+        _actions_reset bad_config 1
         return 0
     fi
     events_json=$(jq -Rn '[inputs]' <<<"$events")
@@ -666,7 +670,7 @@ _get_github_actions_info() {
     done
 
     ((attempted > 0)) || {
-        _set_actions_data no_repos "[]" 0; return 0
+        _actions_reset no_repos 0; return 0
     }
 
     local outcome="success" err=0

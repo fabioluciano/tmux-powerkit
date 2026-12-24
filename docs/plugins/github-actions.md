@@ -13,7 +13,7 @@ set -g @powerkit_plugins "github,datetime"
 set -g @powerkit_plugin_github_repos "owner/repo,owner/other"
 ```
 
-Only the listed repositories are watched. The `gh` default repository is not used for Actions.
+Only the listed repositories are watched. The `gh` default repository is not used for Actions. Entries that are not `owner/repo` are skipped for Actions.
 
 The plugin needs `curl`, and it needs `jq` for Actions alerts.
 Without `jq` it keeps counting issues and pull requests and reports a degraded state.
@@ -25,8 +25,8 @@ The token is the first of these that is set:
 3. `GH_TOKEN`
 4. `gh auth token`
 
-Reading workflow runs needs Actions read access on the token: `repo` for a classic token, or `actions: read` for a fine-grained token on a private repository.
-Rerunning jobs from the popup uses the `gh` CLI login, not this token, so that login needs write access.
+Reading workflow runs needs Actions read access: a classic token needs `repo` for a private repository, a fine-grained token needs Actions read, and a public repository needs neither.
+Rerunning jobs from the popup calls `gh`, which uses `GH_TOKEN` or `GITHUB_TOKEN` from the environment when either is set, and the `gh` login otherwise. That credential needs Actions write access.
 
 ## Options
 
@@ -47,13 +47,13 @@ Rerunning jobs from the popup uses the `gh` CLI login, not this token, so that l
 - `@default,beta` is the default branch plus `beta`.
 - `main,beta` is only `main` and `beta`.
 
-Names with spaces or other invalid characters are dropped.
+An empty value means `@default`. A name must start with a letter, a digit or `_`, and only ASCII names are accepted. Names with spaces or other invalid characters are dropped.
 If no valid name remains, the plugin watches no branch and reports a degraded state. It never widens the scope.
 
 ### Events
 
 The default list leaves out pull request, `dynamic` and `schedule` runs. Add them to the list to watch them.
-An events list with no valid name leaves the plugin degraded, like an invalid branch scope.
+An empty value means the default list, and names are lowercased. An events list with no valid name leaves the plugin degraded, like an invalid branch scope.
 
 ## What counts as a failure
 
@@ -64,7 +64,7 @@ Branches are not tracked separately: with `main,beta` in scope, a newer success 
 - If it is a `success`, the workflow is resolved.
 - `cancelled`, `skipped` and other conclusions are ignored.
 
-Only the 100 most recent completed runs of a repository are inspected. A failure older than that window counts as resolved.
+Only the 100 most recent completed runs of a repository are inspected, across every event and branch, because filtering happens after the request. A failure older than that window counts as resolved.
 
 ## Status segment and health
 
@@ -82,8 +82,9 @@ A notification is sent once for each new failing run id. A muted run is never no
 - `none` disables notifications.
 
 An unknown value falls back to `tmux`. A missing notifier command is ignored.
-Notified run ids are stored in the PowerKit cache. An id is removed when a later run resolves the failure.
-A rerun that fails again keeps the same run id, so it does not notify a second time.
+Notified and muted run ids are kept in the PowerKit cache and rewritten on every successful collection, so they live as long as the plugin keeps collecting.
+A run id notifies once: a rerun that fails again keeps the same id and does not notify a second time.
+A mute stays with its run id, so a rerun of a muted run stays hidden.
 
 ## Popup
 
@@ -94,15 +95,15 @@ Select a run, then select an action:
 
 - `open` opens the run page with `gh run view --web`. If `gh` is missing or fails, the run URL is opened with the system browser, and only when it is an `https://` URL.
 - `rerun failed jobs` runs `gh run rerun <id> --repo <repo> --failed`. It needs `gh` and runs only when you select it.
-- `mute this run` hides the run from the list and from the count until a later run resolves it.
+- `mute this run` hides the run from the list and from the count. The mute stays with that run id, including after a rerun.
 
 Cancelling the action prompt does nothing.
-The status segment applies a mute at its next collection, usually within `cache_ttl` plus the tmux status interval.
+The status segment applies a mute at its next collection, usually within `cache_ttl` plus two status intervals.
 
 ## API requests
 
 Each collection makes one `GET /repos/{owner}/{repo}/actions/runs?status=completed&per_page=100` request per repository.
-When the scope includes `@default`, the default branch is read from `GET /repos/{owner}/{repo}` and cached for a day.
+When the scope includes `@default`, the default branch is read from `GET /repos/{owner}/{repo}` and cached for a day. A very long `owner/repo` skips that cache and is read on every collection.
 
 - If some repositories fail, the plugin keeps the last known failures of those repositories and refreshes the others.
 - If every repository fails, it keeps the last known failures and reports a degraded state.

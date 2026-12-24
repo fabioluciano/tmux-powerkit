@@ -437,6 +437,17 @@ actions_run() {
     assert_line "monitored="
 }
 
+@test "github actions: an over-long repo name resolves the default branch without caching" {
+    setup_actions_api
+    local long_repo="o/$(printf 'r%.0s' {1..150})"
+    export LONG_REPO="$long_repo"
+    api_repo "$long_repo" main
+    api_runs "$long_repo" "1:10:main:push:failure:01"
+    actions_run 'setopt repos "$LONG_REPO"; _get_github_actions_info
+        echo "ids=$(ids) cached=$(ls "$XDG_CACHE_HOME/tmux-powerkit/data" | grep -c "^github_repo_default_branch" || true)"'
+    assert_output "ids=1 cached=0"
+}
+
 @test "github actions: invalid branch config degrades instead of widening scope" {
     setup_actions_api
     api_repo o/r main
@@ -589,10 +600,10 @@ actions_run() {
     assert_output "tmux|display-message|--|GitHub Actions failed: o/r / wf10 (main)"
 }
 
-@test "github actions: a later success prunes the run_id and a new failure notifies again" {
+@test "github actions: a later success keeps the run_id and a new failure notifies again" {
     setup_actions_api
     api_repo o/r main
-    notified() { cat "$XDG_CACHE_HOME/tmux-powerkit/data/github_actions_notified_ids" 2>/dev/null || true; }
+    notified() { sort "$XDG_CACHE_HOME/tmux-powerkit/data/github_actions_notified_ids" 2>/dev/null | paste -sd, - || true; }
 
     api_runs o/r "1:10:main:push:failure:01"
     actions_run 'setopt repos o/r; _get_github_actions_info'
@@ -602,12 +613,12 @@ actions_run() {
     api_runs o/r "1:10:main:push:failure:01" "2:10:main:push:success:02"
     actions_run 'setopt repos o/r; _get_github_actions_info'
     run notified
-    assert_output ""
+    assert_output "1"
 
     api_runs o/r "1:10:main:push:failure:01" "2:10:main:push:success:02" "3:10:main:push:failure:03"
     actions_run 'setopt repos o/r; _get_github_actions_info'
     run notified
-    assert_output "3"
+    assert_output "1,3"
 
     run grep -c '^tmux|' "$LOG"
     assert_output "2"
@@ -670,14 +681,56 @@ actions_run() {
     [[ ! -s "$LOG" ]]
 }
 
-@test "github actions: muted ids of resolved runs are pruned" {
+@test "github actions: muted ids survive a resolved run" {
     setup_actions_api
     api_repo o/r main
     api_runs o/r "1:10:main:push:failure:01"
     actions_run 'setopt repos o/r; cache_set github_actions_muted_ids "$(printf "1\n7")"
         _get_github_actions_info
-        echo "muted=$(cache_get github_actions_muted_ids 86400)"'
-    assert_output "muted=1"
+        echo "muted=$(cache_get github_actions_muted_ids 86400 | sort | paste -sd, -)"'
+    assert_output "muted=1,7"
+}
+
+@test "github actions: a repos list without a valid entry clears the popup runs cache" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_actions_info
+        setopt repos "not-a-repo"; _get_github_actions_info
+        echo "out=$(plugin_data_get actions_outcome)"
+        cache_get github_actions_runs 2592000 || echo runs_cache_cleared'
+    assert_line "out=no_repos"
+    assert_line "runs_cache_cleared"
+}
+
+@test "github actions: a run missing from the completed window keeps its notified and muted ids" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_actions_info'
+    run grep -c '^tmux|' "$LOG"
+    assert_output "1"
+
+    api_runs o/r "9:11:main:push:success:01"
+    actions_run 'setopt repos o/r; cache_set github_actions_muted_ids "1"; _get_github_actions_info
+        echo "notified=$(cache_get github_actions_notified_ids 86400 | sort | paste -sd, -) muted=$(cache_get github_actions_muted_ids 86400 | sort | paste -sd, -)"'
+    assert_output "notified=1 muted=1"
+
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_actions_info; echo "n=$(plugin_data_get actions_failures)"'
+    assert_output "n=0"
+    run grep -c '^tmux|' "$LOG"
+    assert_output "1"
+}
+
+@test "github actions: disabling Actions clears the popup runs cache" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_actions_info
+        setopt actions_enabled false; _get_github_actions_info
+        cache_get github_actions_runs 2592000 || echo runs_cache_cleared'
+    assert_output "runs_cache_cleared"
 }
 
 # =============================================================================
