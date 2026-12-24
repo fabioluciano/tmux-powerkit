@@ -2,6 +2,12 @@
 
 All notable changes to tmux-powerkit will be documented in this file.
 
+## [7.8.0](https://github.com/fabioluciano/tmux-powerkit/compare/v7.7.3...v7.8.0) (2026-12-24)
+
+### Features
+
+* **crypto:** map XNO to CoinGecko's nano id ([#278](https://github.com/fabioluciano/tmux-powerkit/issues/278)) ([6954c22](https://github.com/fabioluciano/tmux-powerkit/commit/6954c220480b41f87eb316b0885a81e4c55949d1))
+
 ## [7.7.3](https://github.com/fabioluciano/tmux-powerkit/compare/v7.7.2...v7.7.3) (2026-12-14)
 
 ### Bug Fixes
