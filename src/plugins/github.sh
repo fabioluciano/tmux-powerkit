@@ -34,6 +34,15 @@ plugin_check_dependencies() {
 
 GITHUB_API="https://api.github.com"
 
+# Actions failure alerts: monitored events, and cache keys shared with
+# src/helpers/github_actions_selector.sh (the popup reads the same state).
+GITHUB_ACTIONS_DEFAULT_EVENTS="push,release,workflow_dispatch,repository_dispatch"
+GITHUB_ACTIONS_RUNS_KEY="github_actions_runs"
+GITHUB_ACTIONS_NOTIFIED_KEY="github_actions_notified_ids"
+GITHUB_ACTIONS_MUTED_KEY="github_actions_muted_ids"
+# The runs cache holds state (active failures), not a refreshable value: keep it 30 days.
+GITHUB_ACTIONS_STATE_TTL=2592000
+
 plugin_declare_options() {
     # Repository configuration
     declare_option "repos" "string" "" "Comma-separated list of owner/repo"
@@ -50,6 +59,7 @@ plugin_declare_options() {
     declare_option "icon" "icon" $'\U000F02A4' "Plugin icon"
     declare_option "icon_issue" "icon" $'\U0000F41B' "Issues icon"
     declare_option "icon_pr" "icon" $'\U0000F407' "PR icon"
+    declare_option "icon_actions" "icon" $'\U000F0028' "GitHub Actions failure icon"
 
     # Thresholds
     declare_option "warning_threshold_issues" "number" "10" "Warning when issues exceed threshold"
@@ -57,6 +67,17 @@ plugin_declare_options() {
 
     # Cache
     declare_option "cache_ttl" "number" "300" "Cache duration in seconds"
+
+    # Actions failure alerts
+    declare_option "actions_enabled" "bool" "true" "Monitor GitHub Actions workflow failures"
+    declare_option "actions_branches" "string" "@default" "Comma-separated branches to monitor; @default = repo default branch"
+    declare_option "actions_events" "string" "$GITHUB_ACTIONS_DEFAULT_EVENTS" "Comma-separated workflow run events to monitor"
+    declare_option "actions_notification" "string" "tmux" "Failure notification channel: none, tmux, system or both"
+
+    # Keybindings
+    declare_option "keybinding_actions" "key" "M-g" "Keybinding for Actions failures popup"
+    declare_option "popup_width" "string" "60%" "Popup width"
+    declare_option "popup_height" "string" "80%" "Popup height"
 }
 
 # =============================================================================
@@ -81,7 +102,89 @@ _get_token() {
         printf '%s' "$GH_TOKEN"
         return 0
     }
-    return 1
+    # Last resort: the gh CLI login (covers keyring-stored tokens).
+    has_cmd gh || return 1
+    token=$(run_with_timeout 5 gh auth token 2>/dev/null) || return 1
+    [[ -n "$token" ]] || return 1
+    printf '%s' "$token"
+}
+
+# -----------------------------------------------------------------------------
+# Actions boundary helpers (pure: no tmux, network or cache access)
+# -----------------------------------------------------------------------------
+
+# CSV -> one trimmed, de-duplicated item per line. Items not matching the
+# regex $2 are dropped, never kept, so a typo narrows monitoring instead of
+# widening it.
+_csv_items() {
+    local item
+    local -a items
+    local -A seen=()
+    IFS=',' read -ra items <<<"$1"
+    for item in "${items[@]}"; do
+        item=$(trim "$item")
+        [[ "$item" =~ $2 ]] || continue
+        [[ -n "${seen[$item]+x}" ]] && continue
+        seen[$item]=1
+        printf '%s\n' "$item"
+    done
+}
+
+# Branch scope CSV -> branch names, `@default` kept as a per-repo marker.
+# Empty input means `@default`; non-empty input with no valid name fails.
+# shortcut: ASCII branch names only, extend the regex if non-ASCII branches matter.
+_parse_actions_branches() {
+    local csv
+    csv=$(trim "${1:-}")
+    [[ -z "$csv" ]] && csv="@default"
+    local out
+    out=$(_csv_items "$csv" '^(@default|[A-Za-z0-9_][A-Za-z0-9._/-]*)$')
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
+}
+
+# Event CSV -> lowercase event names. Empty input means the default events;
+# non-empty input with no valid name fails.
+_parse_actions_events() {
+    local csv
+    csv=$(trim "${1:-}")
+    [[ -z "$csv" ]] && csv="$GITHUB_ACTIONS_DEFAULT_EVENTS"
+    local out
+    out=$(_csv_items "${csv,,}" '^[a-z][a-z_]*$')
+    [[ -n "$out" ]] || return 1
+    printf '%s\n' "$out"
+}
+
+# Any value other than none|tmux|system|both falls back to the default `tmux`.
+_normalize_notification_mode() {
+    local mode
+    mode=$(trim "${1:-}")
+    mode="${mode,,}"
+    case "$mode" in
+    none | tmux | system | both) printf '%s' "$mode" ;;
+    *) printf 'tmux' ;;
+    esac
+}
+
+# Cache key holding a repo's default branch.
+# shortcut: sanitising can collide (a/b.c vs a/b_c), acceptable for a TTL cache of branch names.
+_actions_default_branch_key() {
+    printf 'github_repo_default_branch_%s' "${1//[^a-zA-Z0-9_-]/_}"
+}
+
+# API boundary: workflow-runs response on stdin -> JSON array of run records
+# {id, repo, workflow, workflow_id, branch, event, conclusion, url,
+#  updated_at, created_at}. Fails on a body without a workflow_runs array so an
+# API error is never read as "zero runs". Values travel as JSON, never as shell text.
+_normalize_actions_runs() {
+    jq -ce --arg repo "$1" '
+        (.workflow_runs | if type == "array" then . else error("no workflow_runs") end)
+        | map(select(.id != null) | {
+            id, repo: $repo, workflow: (.name // ""), workflow_id,
+            branch: (.head_branch // ""), event, conclusion,
+            url: .html_url, updated_at, created_at
+        })
+    ' 2>/dev/null
 }
 
 _verify_token() {
@@ -409,6 +512,124 @@ _get_github_info() {
     echo "$total_issues $total_prs $api_error $outcome"
 }
 
+# -----------------------------------------------------------------------------
+# Actions collection
+# -----------------------------------------------------------------------------
+
+# Default branch of owner/repo, cached for a day (it almost never changes).
+_actions_default_branch() {
+    local key branch
+    key=$(_actions_default_branch_key "$1/$2")
+    cache_get "$key" 86400 && return 0
+    branch=$(_make_github_api_call "$GITHUB_API/repos/$1/$2" |
+        jq -er '.default_branch | select(type == "string" and length > 0)') || return 1
+    cache_set "$key" "$branch"
+    printf '%s' "$branch"
+}
+
+# Latest eligible completed run per (workflow, branch) that is still failing,
+# as a Shape A JSON array. $3 = branch scope lines (`@default` allowed), $4 = events JSON array.
+# A newer success resolves a failure; cancelled/skipped and other conclusions are ignored.
+# shortcut: only the 100 most recent completed runs per repo are inspected, so a
+# failure older than that window counts as resolved. Paginate if repos are busier.
+_fetch_actions_failures() {
+    local -
+    set -o pipefail
+    local owner="$1" repo="$2" branch branches_json
+    local -a names=()
+    while IFS= read -r branch; do
+        [[ "$branch" == "@default" ]] && { branch=$(_actions_default_branch "$owner" "$repo") || return 1; }
+        names+=("$branch")
+    done <<<"$3"
+    branches_json=$(printf '%s\n' "${names[@]}" | jq -Rn '[inputs] | unique') || return 1
+
+    _make_github_api_call "$GITHUB_API/repos/$owner/$repo/actions/runs?status=completed&per_page=100" |
+        _normalize_actions_runs "$owner/$repo" |
+        jq -ce --argjson branches "$branches_json" --argjson events "$4" '
+            map(select((.event | IN($events[])) and (.branch | IN($branches[]))
+                       and (.conclusion | IN("success", "failure", "timed_out"))))
+            | group_by([.workflow_id, .branch])
+            | map(max_by(.created_at))
+            | map(select(.conclusion != "success"))
+        '
+}
+
+# Publish Actions data for rendering. Usage: _set_actions_data OUTCOME RUNS_JSON ERROR(0|1)
+_set_actions_data() {
+    local count=0
+    [[ "$2" != "[]" ]] && count=$(jq 'length' <<<"$2")
+    plugin_data_set "actions_outcome" "$1"
+    plugin_data_set "actions_runs_json" "$2"
+    plugin_data_set "actions_failures" "$count"
+    plugin_data_set "actions_error" "$3"
+}
+
+# Collect active Actions failures for every configured repo into plugin data
+# (actions_runs_json, actions_failures, actions_error, actions_outcome) and the
+# shared runs cache. Returns 1 only when every repo request failed; then the
+# cache is left alone and the cached failures stay visible.
+_get_github_actions_info() {
+    local repos_csv
+    repos_csv=$(get_option "repos")
+
+    [[ "$(get_option "actions_enabled")" == "true" ]] || {
+        _set_actions_data disabled "[]" 0; return 0
+    }
+    [[ -n "$repos_csv" ]] || {
+        _set_actions_data no_repos "[]" 0; return 0
+    }
+    has_cmd jq || {
+        _set_actions_data no_jq "[]" 1; return 0
+    }
+
+    local branches events events_json
+    if ! branches=$(_parse_actions_branches "$(get_option "actions_branches")") ||
+        ! events=$(_parse_actions_events "$(get_option "actions_events")"); then
+        _set_actions_data bad_config "[]" 1
+        return 0
+    fi
+    events_json=$(jq -Rn '[inputs]' <<<"$events")
+
+    local prior merged="[]" fetched repo_spec attempted=0 failed=0
+    local -a repos failed_names=()
+    prior=$(cache_get "$GITHUB_ACTIONS_RUNS_KEY" "$GITHUB_ACTIONS_STATE_TTL") || prior="[]"
+    jq -e 'type == "array"' <<<"$prior" &>/dev/null || prior="[]"
+
+    IFS=',' read -ra repos <<<"$repos_csv"
+    for repo_spec in "${repos[@]}"; do
+        repo_spec=$(trim "$repo_spec")
+        [[ "$repo_spec" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || continue
+        ((++attempted))
+        if fetched=$(_fetch_actions_failures "${repo_spec%%/*}" "${repo_spec#*/}" "$branches" "$events_json"); then
+            merged=$(jq -cn --argjson a "$merged" --argjson b "$fetched" '$a + $b')
+        else
+            ((++failed))
+            failed_names+=("$repo_spec")
+        fi
+    done
+
+    ((attempted > 0)) || {
+        _set_actions_data no_repos "[]" 0; return 0
+    }
+
+    local outcome="success" err=0
+    if ((failed > 0)); then
+        local failed_json retained
+        failed_json=$(printf '%s\n' "${failed_names[@]}" | jq -Rn '[inputs]')
+        retained=$(jq -c --argjson f "$failed_json" 'map(select(.repo | IN($f[])))' <<<"$prior")
+        if ((failed == attempted)); then
+            _set_actions_data transport_error "$retained" 1
+            return 1
+        fi
+        merged=$(jq -cn --argjson a "$merged" --argjson b "$retained" '$a + $b')
+        outcome="partial_failure"
+        err=1
+    fi
+
+    cache_set "$GITHUB_ACTIONS_RUNS_KEY" "$merged"
+    _set_actions_data "$outcome" "$merged" "$err"
+}
+
 plugin_collect() {
     if _is_authenticated; then
         plugin_data_set "authenticated" "1"
@@ -437,6 +658,9 @@ plugin_collect() {
     plugin_data_set "total" "$total"
     plugin_data_set "api_error" "$api_error"
     plugin_data_set "api_outcome" "$outcome"
+
+    # Actions has its own outcome (actions_error); its failure never discards issue/PR data.
+    _get_github_actions_info
 
     # If every requested counter failed, refuse to overwrite the prior
     # cache so the lifecycle can mark it stale.

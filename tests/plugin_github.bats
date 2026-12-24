@@ -181,3 +181,323 @@ setup() {
     assert_success
     assert_output --partial "id=github"
 }
+
+# =============================================================================
+# Actions: options and boundary helpers
+# =============================================================================
+
+@test "github actions: option defaults" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        _set_plugin_context github
+        plugin_declare_options
+        for o in keybinding_actions popup_width popup_height actions_enabled actions_branches actions_events actions_notification; do
+            echo "$o=$(get_option "$o")"
+        done
+        [[ -n "$(get_option icon_actions)" ]] && echo icon_actions=set
+        get_plugin_keybinding_options github || true
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output --partial "keybinding_actions=M-g"
+    assert_output --partial "popup_width=60%"
+    assert_output --partial "popup_height=80%"
+    assert_output --partial "actions_enabled=true"
+    assert_output --partial "actions_branches=@default"
+    assert_output --partial "actions_events=push,release,workflow_dispatch,repository_dispatch"
+    assert_output --partial "actions_notification=tmux"
+    assert_output --partial "icon_actions=set"
+    assert_line "keybinding_actions"
+}
+
+@test "github actions: _parse_actions_branches keeps @default, trims, dedupes, drops invalid" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        echo "empty=$(_parse_actions_branches "" | paste -sd, -)"
+        echo "default=$(_parse_actions_branches "@default, beta ,beta" | paste -sd, -)"
+        echo "explicit=$(_parse_actions_branches "main,beta" | paste -sd, -)"
+        echo "mixed=$(_parse_actions_branches "main,bad branch,-x" | paste -sd, -)"
+        _parse_actions_branches "bad branch,;rm" >/dev/null && echo "allinvalid=ok" || echo "allinvalid=fail"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output --partial "empty=@default"
+    assert_output --partial "default=@default,beta"
+    assert_output --partial "explicit=main,beta"
+    assert_output --partial "mixed=main"
+    assert_output --partial "allinvalid=fail"
+}
+
+@test "github actions: _parse_actions_events defaults, lowercases, drops invalid" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        echo "empty=$(_parse_actions_events "" | paste -sd, -)"
+        echo "custom=$(_parse_actions_events "Push, schedule;x" | paste -sd, -)"
+        _parse_actions_events "1,;" >/dev/null && echo "allinvalid=ok" || echo "allinvalid=fail"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output --partial "empty=push,release,workflow_dispatch,repository_dispatch"
+    assert_output --partial "custom=push"
+    assert_output --partial "allinvalid=fail"
+}
+
+@test "github actions: _normalize_notification_mode" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        for m in none tmux system both " BOTH " "" bogus; do printf "[%s]" "$(_normalize_notification_mode "$m")"; done
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output "[none][tmux][system][both][both][tmux][tmux]"
+}
+
+@test "github actions: _normalize_actions_runs emits Shape A and keeps metacharacters inert" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        printf "%s" "{\"workflow_runs\":[{\"id\":42,\"name\":\"CI \$(touch /tmp/pwn)\",\"workflow_id\":7,\"head_branch\":\"main\",\"event\":\"push\",\"conclusion\":\"failure\",\"html_url\":\"https://x/42\",\"updated_at\":\"u\",\"created_at\":\"c\",\"extra\":1},{\"name\":\"no id\"}]}" |
+            _normalize_actions_runs "o/r"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output '[{"id":42,"repo":"o/r","workflow":"CI $(touch /tmp/pwn)","workflow_id":7,"branch":"main","event":"push","conclusion":"failure","url":"https://x/42","updated_at":"u","created_at":"c"}]'
+}
+
+@test "github actions: _normalize_actions_runs fails on API error bodies" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        printf "%s" "{\"message\":\"API rate limit exceeded\"}" | _normalize_actions_runs "o/r"
+    ' _ "$POWERKIT_ROOT"
+    assert_failure
+}
+
+@test "github actions: _get_token falls back to gh auth token only when option and env are unset" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        _set_plugin_context github
+        plugin_declare_options
+        unset GITHUB_TOKEN GH_TOKEN
+        has_cmd() { [[ "$1" == gh ]]; }
+        run_with_timeout() { shift; "$@"; }
+        gh() { echo ghtoken; }
+        echo "fallback=$(_get_token)"
+        GH_TOKEN=envtoken
+        echo "env=$(_get_token)"
+        unset GH_TOKEN
+        gh() { return 1; }
+        _get_token && echo "none=ok" || echo "none=fail"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output --partial "fallback=ghtoken"
+    assert_output --partial "env=envtoken"
+    assert_output --partial "none=fail"
+}
+
+@test "github actions: default-branch cache key is filesystem-safe" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        _actions_default_branch_key "owner/re.po"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output "github_repo_default_branch_owner_re_po"
+}
+
+# =============================================================================
+# Actions: collection (Task 1)
+# =============================================================================
+
+# Stubs the API boundary. A request for .../repos/o/r/actions/runs?x reads
+# $F/repos_o_r_actions_runs.json; a missing file is a transport error.
+setup_actions_api() {
+    export F="$BATS_TEST_TMPDIR/api" STUBS="$BATS_TEST_TMPDIR/stubs.sh"
+    mkdir -p "$F"
+    cat >"$STUBS" <<'EOF'
+_is_authenticated() { return 0; }
+_has_repos_configured() { return 0; }
+_make_github_api_call() {
+    local p="${1#https://api.github.com/}"
+    p="${p%%\?*}"
+    p="${p//\//_}"
+    [[ -f "$F/$p.json" ]] && cat "$F/$p.json"
+}
+setopt() { _PLUGIN_OPTIONS_CACHE["github:$1"]="$2"; }
+ids() { plugin_data_get actions_runs_json | jq -r 'map(.id) | sort | join(",")'; }
+EOF
+}
+
+# api_repo owner/repo default_branch
+api_repo() { printf '{"default_branch":"%s"}' "$2" >"$F/repos_${1//\//_}.json"; }
+
+# api_runs owner/repo "id:workflow_id:branch:event:conclusion:created" ...
+# `created` is an opaque sortable string.
+api_runs() {
+    local repo="$1" r id wf br ev co cr
+    shift
+    for r in "$@"; do
+        IFS=: read -r id wf br ev co cr <<<"$r"
+        jq -cn --argjson id "$id" --argjson wf "$wf" --arg br "$br" --arg ev "$ev" --arg co "$co" --arg cr "$cr" \
+            '{id: $id, name: "wf\($wf)", workflow_id: $wf, head_branch: $br, event: $ev, conclusion: $co,
+              html_url: "https://github.com/o/r/actions/runs/\($id)", updated_at: $cr, created_at: $cr}'
+    done | jq -cs '{workflow_runs: .}' >"$F/repos_${repo//\//_}_actions_runs.json"
+}
+
+# actions_run '<script>': runs the script with the plugin loaded and the API stubbed.
+actions_run() {
+    run bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh"
+        source "$POWERKIT_ROOT/src/plugins/github.sh"
+        _set_plugin_context github
+        plugin_declare_options
+        source "$STUBS"
+        '"$1"
+}
+
+@test "github actions: default scope keeps only important failures on the default branch" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r \
+        "1:10:main:push:failure:05" \
+        "2:11:main:pull_request:failure:05" \
+        "3:12:main:dynamic:failure:05" \
+        "4:13:main:schedule:failure:05" \
+        "5:14:feature:push:failure:05" \
+        "6:15:main:push:cancelled:05" \
+        "7:16:main:push:skipped:05" \
+        "8:17:main:release:timed_out:05" \
+        "9:18:main:workflow_dispatch:success:05"
+    actions_run 'setopt repos o/r
+        _get_github_actions_info
+        echo "rc=$? ids=$(ids) n=$(plugin_data_get actions_failures) err=$(plugin_data_get actions_error) out=$(plugin_data_get actions_outcome)"
+        echo "cached_default=$(cache_get github_repo_default_branch_o_r 86400)"'
+    assert_success
+    assert_line "rc=0 ids=1,8 n=2 err=0 out=success"
+    assert_line "cached_default=main"
+}
+
+@test "github actions: only the latest eligible run per workflow counts" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r \
+        "1:10:main:push:failure:01" "2:10:main:push:success:02" \
+        "3:11:main:push:success:01" "4:11:main:push:failure:02" \
+        "5:12:main:push:failure:01" "6:12:main:push:cancelled:02" \
+        "7:13:main:push:failure:01" "8:13:main:pull_request:success:02"
+    actions_run 'setopt repos o/r; _get_github_actions_info; echo "ids=$(ids)"'
+    assert_output "ids=4,5,7"
+}
+
+@test "github actions: @default,beta adds beta; main,beta excludes the default branch" {
+    setup_actions_api
+    api_repo o/r develop
+    api_runs o/r "1:10:develop:push:failure:01" "2:11:beta:push:failure:01" "3:12:main:push:failure:01"
+    actions_run 'setopt repos o/r
+        setopt actions_branches "@default, beta"; _get_github_actions_info; echo "plus=$(ids)"
+        setopt actions_branches "main,beta"; _get_github_actions_info; echo "only=$(ids)"'
+    assert_line "plus=1,2"
+    assert_line "only=2,3"
+}
+
+@test "github actions: explicit branches need no repository metadata request" {
+    setup_actions_api
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; setopt actions_branches main; _get_github_actions_info; echo "rc=$? ids=$(ids)"'
+    assert_output "rc=0 ids=1"
+}
+
+@test "github actions: a later success on another branch does not resolve a failure" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01" "2:10:beta:push:success:02"
+    actions_run 'setopt repos o/r; setopt actions_branches "@default,beta"; _get_github_actions_info; echo "ids=$(ids)"'
+    assert_output "ids=1"
+}
+
+@test "github actions: invalid branch config degrades instead of widening scope" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; setopt actions_branches "bad branch"
+        _get_github_actions_info
+        echo "rc=$? ids=[$(ids)] err=$(plugin_data_get actions_error) out=$(plugin_data_get actions_outcome)"'
+    assert_output "rc=0 ids=[] err=1 out=bad_config"
+}
+
+@test "github actions: total API failure keeps cached failures and reports an error" {
+    setup_actions_api
+    actions_run 'setopt repos o/r
+        prior="[{\"id\":5,\"repo\":\"o/r\",\"workflow\":\"w\",\"workflow_id\":1,\"branch\":\"main\",\"event\":\"push\",\"conclusion\":\"failure\",\"url\":\"u\",\"updated_at\":\"t\",\"created_at\":\"t\"}]"
+        cache_set github_actions_runs "$prior"
+        _get_github_actions_info
+        echo "rc=$? ids=$(ids) n=$(plugin_data_get actions_failures) err=$(plugin_data_get actions_error) out=$(plugin_data_get actions_outcome)"
+        [[ "$(cache_get github_actions_runs 86400)" == "$prior" ]] && echo cache_untouched'
+    assert_line "rc=1 ids=5 n=1 err=1 out=transport_error"
+    assert_line "cache_untouched"
+}
+
+@test "github actions: an API error body is a failure, not zero runs" {
+    setup_actions_api
+    api_repo o/r main
+    printf '{"message":"API rate limit exceeded"}' >"$F/repos_o_r_actions_runs.json"
+    actions_run 'setopt repos o/r; _get_github_actions_info; echo "rc=$? out=$(plugin_data_get actions_outcome)"'
+    assert_output "rc=1 out=transport_error"
+}
+
+@test "github actions: partial failure keeps the failed repo's cached runs and refreshes the rest" {
+    setup_actions_api
+    api_repo o/ok main
+    api_runs o/ok "20:10:main:push:failure:01"
+    actions_run 'setopt repos "o/ok,o/bad"
+        prior="[{\"id\":5,\"repo\":\"o/bad\",\"workflow_id\":1,\"branch\":\"main\"},{\"id\":6,\"repo\":\"o/ok\",\"workflow_id\":2,\"branch\":\"main\"}]"
+        cache_set github_actions_runs "$prior"
+        _get_github_actions_info
+        echo "rc=$? ids=$(ids) err=$(plugin_data_get actions_error) out=$(plugin_data_get actions_outcome)"
+        echo "cached=$(cache_get github_actions_runs 86400 | jq -r "map(.id) | sort | join(\",\")")"'
+    assert_line "rc=0 ids=5,20 err=1 out=partial_failure"
+    assert_line "cached=5,20"
+}
+
+@test "github actions: missing jq skips collection with a degraded outcome" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r
+        has_cmd() { [[ "$1" != jq ]] && command -v "$1" >/dev/null; }
+        _get_github_actions_info
+        echo "rc=$? n=$(plugin_data_get actions_failures) err=$(plugin_data_get actions_error) out=$(plugin_data_get actions_outcome)"
+        cache_get github_actions_runs 86400 || echo cache_empty'
+    assert_line "rc=0 n=0 err=1 out=no_jq"
+    assert_line "cache_empty"
+}
+
+@test "github actions: disabled or without repos reports nothing and no error" {
+    setup_actions_api
+    actions_run 'setopt repos o/r; setopt actions_enabled false
+        _get_github_actions_info; echo "disabled rc=$? n=$(plugin_data_get actions_failures) err=$(plugin_data_get actions_error)"
+        setopt actions_enabled true; setopt repos ""
+        _get_github_actions_info; echo "norepos rc=$? n=$(plugin_data_get actions_failures) err=$(plugin_data_get actions_error)"'
+    assert_line "disabled rc=0 n=0 err=0"
+    assert_line "norepos rc=0 n=0 err=0"
+}
+
+@test "github actions: plugin_collect keeps issue/PR counts and adds Actions data" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r
+        _get_github_info() { echo "3 1 0 success"; }
+        plugin_collect
+        echo "rc=$? issues=$(plugin_data_get issues) prs=$(plugin_data_get prs) total=$(plugin_data_get total) actions=$(plugin_data_get actions_failures)"'
+    assert_output "rc=0 issues=3 prs=1 total=4 actions=1"
+}
+
+@test "github actions: Actions API failure does not discard issue/PR data" {
+    setup_actions_api
+    actions_run 'setopt repos o/r
+        _get_github_info() { echo "3 1 0 success"; }
+        plugin_collect
+        echo "rc=$? issues=$(plugin_data_get issues) err=$(plugin_data_get actions_error)"'
+    assert_output "rc=0 issues=3 err=1"
+}
