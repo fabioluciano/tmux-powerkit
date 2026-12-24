@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # =============================================================================
 # Plugin: github
-# Description: Monitor GitHub repositories for issues and PRs
+# Description: Monitor GitHub repositories for issues, PRs and Actions failures
 # Dependencies: curl, jq (optional for better parsing), gh CLI (optional)
 # =============================================================================
 
@@ -15,7 +15,7 @@ POWERKIT_ROOT="${POWERKIT_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && p
 plugin_get_metadata() {
     metadata_set "id" "github"
     metadata_set "name" "GitHub"
-    metadata_set "description" "Monitor GitHub repos for issues and PRs"
+    metadata_set "description" "Monitor GitHub repos for issues, PRs and Actions failures"
 }
 
 # =============================================================================
@@ -40,8 +40,10 @@ GITHUB_ACTIONS_DEFAULT_EVENTS="push,release,workflow_dispatch,repository_dispatc
 GITHUB_ACTIONS_RUNS_KEY="github_actions_runs"
 GITHUB_ACTIONS_NOTIFIED_KEY="github_actions_notified_ids"
 GITHUB_ACTIONS_MUTED_KEY="github_actions_muted_ids"
-# The runs cache holds state (active failures), not a refreshable value: keep it 30 days.
-GITHUB_ACTIONS_STATE_TTL=2592000
+# Runs, notified ids and muted ids are state, not refreshable values: keep them 30 days.
+GITHUB_ACTIONS_STATE_TTL=$((30 * 86400))
+GITHUB_ACTIONS_DEFAULT_BRANCH_TTL=86400
+GITHUB_ACTIONS_RUNS_PER_PAGE=100
 
 plugin_declare_options() {
     # Repository configuration
@@ -109,14 +111,7 @@ _get_token() {
     printf '%s' "$token"
 }
 
-# -----------------------------------------------------------------------------
-# Actions boundary helpers (pure: no tmux, network or cache access)
-# -----------------------------------------------------------------------------
-
-# CSV -> one trimmed, de-duplicated item per line. Items not matching the
-# regex $2 are dropped, never kept, so a typo narrows monitoring instead of
-# widening it.
-_csv_items() {
+_csv_valid_items() {
     local item
     local -a items
     local -A seen=()
@@ -138,7 +133,7 @@ _parse_actions_branches() {
     csv=$(trim "${1:-}")
     [[ -z "$csv" ]] && csv="@default"
     local out
-    out=$(_csv_items "$csv" '^(@default|[A-Za-z0-9_][A-Za-z0-9._/-]*)$')
+    out=$(_csv_valid_items "$csv" '^(@default|[A-Za-z0-9_][A-Za-z0-9._/-]*)$')
     [[ -n "$out" ]] || return 1
     printf '%s\n' "$out"
 }
@@ -150,7 +145,7 @@ _parse_actions_events() {
     csv=$(trim "${1:-}")
     [[ -z "$csv" ]] && csv="$GITHUB_ACTIONS_DEFAULT_EVENTS"
     local out
-    out=$(_csv_items "${csv,,}" '^[a-z][a-z_]*$')
+    out=$(_csv_valid_items "${csv,,}" '^[a-z][a-z_]*$')
     [[ -n "$out" ]] || return 1
     printf '%s\n' "$out"
 }
@@ -166,10 +161,9 @@ _normalize_notification_mode() {
     esac
 }
 
-# Cache key holding a repo's default branch.
-# shortcut: sanitising can collide (a/b.c vs a/b_c), acceptable for a TTL cache of branch names.
+# Cache key holding a repo's default branch; hex keeps distinct repos on distinct keys.
 _actions_default_branch_key() {
-    printf 'github_repo_default_branch_%s' "${1//[^a-zA-Z0-9_-]/_}"
+    printf 'github_repo_default_branch_%s' "$(printf '%s' "$1" | od -An -tx1 | tr -d ' \n')"
 }
 
 # API boundary: workflow-runs response on stdin -> JSON array of run records
@@ -267,9 +261,6 @@ plugin_get_health() {
     prs=$(plugin_data_get "prs")
 
     local warning_threshold_issues warning_threshold_prs
-    [[ "$(plugin_data_get "actions_failures")" -gt 0 ]] && {
-        printf 'error'; return
-    }
     warning_threshold_issues=$(get_option "warning_threshold_issues")
     warning_threshold_prs=$(get_option "warning_threshold_prs")
 
@@ -519,22 +510,18 @@ _get_github_info() {
 # Actions collection
 # -----------------------------------------------------------------------------
 
-# Default branch of owner/repo, cached for a day (it almost never changes).
 _actions_default_branch() {
     local key branch
     key=$(_actions_default_branch_key "$1/$2")
-    cache_get "$key" 86400 && return 0
+    cache_get "$key" "$GITHUB_ACTIONS_DEFAULT_BRANCH_TTL" && return 0
     branch=$(_make_github_api_call "$GITHUB_API/repos/$1/$2" |
         jq -er '.default_branch | select(type == "string" and length > 0)') || return 1
     cache_set "$key" "$branch"
     printf '%s' "$branch"
 }
 
-# Latest eligible completed run per (workflow, branch) that is still failing,
-# as a Shape A JSON array. $3 = branch scope lines (`@default` allowed), $4 = events JSON array.
-# A newer success resolves a failure; cancelled/skipped and other conclusions are ignored.
-# shortcut: only the 100 most recent completed runs per repo are inspected, so a
-# failure older than that window counts as resolved. Paginate if repos are busier.
+# Latest completed run per workflow across the whole branch scope that is
+# still failing. A newer success on any watched branch resolves the workflow.
 _fetch_actions_failures() {
     local -
     set -o pipefail
@@ -546,14 +533,16 @@ _fetch_actions_failures() {
     done <<<"$3"
     branches_json=$(printf '%s\n' "${names[@]}" | jq -Rn '[inputs] | unique') || return 1
 
-    _make_github_api_call "$GITHUB_API/repos/$owner/$repo/actions/runs?status=completed&per_page=100" |
+    _make_github_api_call "$GITHUB_API/repos/$owner/$repo/actions/runs?status=completed&per_page=${GITHUB_ACTIONS_RUNS_PER_PAGE}" |
         _normalize_actions_runs "$owner/$repo" |
         jq -ce --argjson branches "$branches_json" --argjson events "$4" '
-            map(select((.event | IN($events[])) and (.branch | IN($branches[]))
-                       and (.conclusion | IN("success", "failure", "timed_out"))))
-            | group_by(.workflow_id)
-            | map(max_by(.created_at))
-            | map(select(.conclusion != "success"))
+            def latest_failing_per_workflow:
+                map(select((.event | IN($events[])) and (.branch | IN($branches[]))
+                           and (.conclusion | IN("success", "failure", "timed_out"))))
+                | group_by(.workflow_id)
+                | map(max_by(.created_at))
+                | map(select(.conclusion != "success"));
+            latest_failing_per_workflow
         '
 }
 

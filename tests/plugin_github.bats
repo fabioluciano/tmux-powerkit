@@ -7,7 +7,7 @@ load './helpers/test_helper.bash'
 
 setup() {
     setup_test_root
-    # Keep the developer's tmux options (and live GitHub calls) out of the tests.
+    # Keep the developer's tmux options out of the tests.
     unset TMUX
 }
 
@@ -254,7 +254,7 @@ setup() {
     assert_output "[none][tmux][system][both][both][tmux][tmux]"
 }
 
-@test "github actions: _normalize_actions_runs emits Shape A and keeps metacharacters inert" {
+@test "github actions: _normalize_actions_runs emits run records and keeps metacharacters inert" {
     run bash -c '
         source "$1/src/core/bootstrap.sh"
         source "$1/src/plugins/github.sh"
@@ -297,24 +297,27 @@ setup() {
     assert_output --partial "none=fail"
 }
 
-@test "github actions: default-branch cache key is filesystem-safe" {
+@test "github actions: default-branch cache key is filesystem-safe and collision-free" {
     run bash -c '
         source "$1/src/core/bootstrap.sh"
         source "$1/src/plugins/github.sh"
         _actions_default_branch_key "owner/re.po"
+        _actions_default_branch_key "owner/re_po"
     ' _ "$POWERKIT_ROOT"
     assert_success
-    assert_output "github_repo_default_branch_owner_re_po"
+    assert_line "github_repo_default_branch_6f776e65722f7265706f"
+    assert_line "github_repo_default_branch_6f776e65722f72655f706f"
+    refute_output --partial "/"
 }
 
 # =============================================================================
-# Actions: collection (Task 1)
+# Actions: collection
 # =============================================================================
 
 # Stubs the API boundary. A request for .../repos/o/r/actions/runs?x reads
 # $F/repos_o_r_actions_runs.json; a missing file is a transport error.
 # Also puts logging tmux/osascript/notify-send mocks first on PATH ($LOG gets one
-# `tool|arg|arg` line per call) and leaves tmux, so no test can reach a real one.
+# `tool|arg|arg` line per call), so no test can reach a real one.
 setup_actions_api() {
     export F="$BATS_TEST_TMPDIR/api" STUBS="$BATS_TEST_TMPDIR/stubs.sh" LOG="$BATS_TEST_TMPDIR/notify.log"
     mkdir -p "$F" "$BATS_TEST_TMPDIR/bin"
@@ -327,7 +330,6 @@ EOF
     cp "$BATS_TEST_TMPDIR/bin/tmux" "$BATS_TEST_TMPDIR/bin/osascript"
     cp "$BATS_TEST_TMPDIR/bin/tmux" "$BATS_TEST_TMPDIR/bin/notify-send"
     export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
-    unset TMUX
     cat >"$STUBS" <<'EOF'
 _is_authenticated() { return 0; }
 _has_repos_configured() { return 0; }
@@ -359,15 +361,18 @@ api_runs() {
     done | jq -cs '{workflow_runs: .}' >"$F/repos_${repo//\//_}_actions_runs.json"
 }
 
-# actions_run '<script>': runs the script with the plugin loaded and the API stubbed.
+# actions_run SCRIPT: runs the script file with the plugin loaded and the API stubbed.
 actions_run() {
+    local script="$BATS_TEST_TMPDIR/actions_run.sh"
+    printf '%s' "$1" >"$script"
     run bash -c '
         source "$POWERKIT_ROOT/src/core/bootstrap.sh"
         source "$POWERKIT_ROOT/src/plugins/github.sh"
         _set_plugin_context github
         plugin_declare_options
         source "$STUBS"
-        '"$1"
+        source "$1"
+    ' _ "$script"
 }
 
 @test "github actions: default scope keeps only important failures on the default branch" {
@@ -386,7 +391,7 @@ actions_run() {
     actions_run 'setopt repos o/r
         _get_github_actions_info
         echo "rc=$? ids=$(ids) n=$(plugin_data_get actions_failures) err=$(plugin_data_get actions_error) out=$(plugin_data_get actions_outcome)"
-        echo "cached_default=$(cache_get github_repo_default_branch_o_r 86400)"'
+        echo "cached_default=$(cache_get github_repo_default_branch_6f2f72 86400)"'
     assert_success
     assert_line "rc=0 ids=1,8 n=2 err=0 out=success"
     assert_line "cached_default=main"
@@ -520,7 +525,7 @@ actions_run() {
 }
 
 # =============================================================================
-# Actions: health, rendering, deduplication, notifications (Task 2)
+# Actions: health, rendering, deduplication, notifications
 # =============================================================================
 
 @test "github actions: an active failure makes health error even with zero issues and PRs" {
@@ -638,7 +643,7 @@ actions_run() {
     assert_success
     [[ ! -e "$BATS_TEST_TMPDIR/pwn1" && ! -e "$BATS_TEST_TMPDIR/pwn2" && ! -e "$BATS_TEST_TMPDIR/pwn3" ]]
     run cat "$LOG"
-    # tmux expands #(...) in messages, so # is doubled; the osascript script text stays constant.
+    # tmux expands #(...) in messages, so # is doubled.
     assert_output --partial "tmux|display-message|--|GitHub Actions failed: o/r / \$(touch $BATS_TEST_TMPDIR/pwn1) ##(touch $BATS_TEST_TMPDIR/pwn2)"
     assert_output --partial "osascript|-e|on run argv|-e|display notification (item 1 of argv) with title (item 2 of argv)|-e|end run|GitHub Actions failed: o/r / \$(touch $BATS_TEST_TMPDIR/pwn1) #(touch $BATS_TEST_TMPDIR/pwn2)"
 }
@@ -676,7 +681,7 @@ actions_run() {
 }
 
 # =============================================================================
-# Actions: popup helper and keybinding (Task 3)
+# Actions: popup helper and keybinding
 # =============================================================================
 
 # popup_cache KEY CONTENT: writes a file into the PowerKit cache directory.
@@ -685,8 +690,8 @@ popup_cache() {
     printf '%s' "$2" >"$XDG_CACHE_HOME/tmux-powerkit/data/$1"
 }
 
-# run_json ID: one Shape A run for o/r, workflow CI, branch main, URL by id.
-run_json() {
+# run_record ID: a jq object expression for one run of o/r, workflow CI, branch main.
+run_record() {
     printf '{id: %s, repo: "o/r", workflow: "CI", workflow_id: 10, branch: "main", event: "push", conclusion: "failure", url: "https://github.com/o/r/actions/runs/%s", updated_at: $ts, created_at: $ts}' "$1" "$1"
 }
 
@@ -697,13 +702,15 @@ popup_runs() {
     popup_cache github_actions_runs "$(jq -cn --arg ts "$ts" --arg tmp "$BATS_TEST_TMPDIR" "$1")"
 }
 
-# popup_run '<script>': sources the popup helper (metadata only), stubs
-# fzf/gh/open/toast as shell functions, then runs the script. No single quotes in the script.
+# popup_run SCRIPT: sources the popup helper (metadata only), stubs
+# fzf/gh/open/toast as shell functions, then runs the script file.
 popup_run() {
     export GH_LOG="$BATS_TEST_TMPDIR/gh.log" OPEN_LOG="$BATS_TEST_TMPDIR/open.log" FZF_STDIN="$BATS_TEST_TMPDIR/fzf.stdin"
     : >"$GH_LOG"
     : >"$OPEN_LOG"
     : >"$FZF_STDIN"
+    local script="$BATS_TEST_TMPDIR/popup_run.sh"
+    printf '%s' "$1" >"$script"
     run bash -c '
         source "$POWERKIT_ROOT/src/core/bootstrap.sh"
         source "$POWERKIT_ROOT/src/helpers/github_actions_selector.sh" --metadata >/dev/null
@@ -721,7 +728,8 @@ popup_run() {
             cat >"$FZF_STDIN"
             sed -n "${FAKE_LINE:-1}p" "$FZF_STDIN"
         }
-        '"$1"
+        source "$1"
+    ' _ "$script"
 }
 
 @test "github actions popup: metadata declares a popup helper" {
@@ -749,7 +757,7 @@ popup_run() {
 }
 
 @test "github actions popup: missing fzf shows a message and opens no selector" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     popup_run 'has_cmd() { [[ "$1" != fzf ]] && command -v "$1" >/dev/null; }
         main && echo "rc=0" || echo "rc=$?"'
     assert_output --partial "fzf is required"
@@ -765,7 +773,7 @@ popup_run() {
 }
 
 @test "github actions popup: lists repo, workflow, branch and age with the run id hidden" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     popup_run 'main >/dev/null
         echo "cols=$(cut -f2- "$FZF_STDIN" | tr "\t" "|")"
         echo "id=$(cut -f1 "$FZF_STDIN")"'
@@ -774,14 +782,14 @@ popup_run() {
 }
 
 @test "github actions popup: muted runs are not listed" {
-    popup_runs "[$(run_json 42),$(run_json 43)]"
+    popup_runs "[$(run_record 42),$(run_record 43)]"
     popup_cache github_actions_muted_ids "43"
     popup_run 'main >/dev/null; echo "ids=$(cut -f1 "$FZF_STDIN" | paste -sd, -)"'
     assert_output "ids=42"
 }
 
 @test "github actions popup: open calls gh with argument boundaries" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     export FAKE_ACTION=open
     popup_run 'main; echo "gh=$(cat "$GH_LOG")"'
     assert_line "gh=run view 42 --repo o/r --web"
@@ -789,21 +797,21 @@ popup_run() {
 }
 
 @test "github actions popup: open falls back to the OS browser when gh fails" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     export FAKE_ACTION=open GH_RC=1
     popup_run 'main; echo "open=$(cat "$OPEN_LOG")"'
     assert_line "open=https://github.com/o/r/actions/runs/42"
 }
 
 @test "github actions popup: rerun failed jobs runs gh rerun only when selected" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     export FAKE_ACTION="rerun failed jobs"
     popup_run 'main; echo "gh=$(cat "$GH_LOG")"'
     assert_line "gh=run rerun 42 --repo o/r --failed"
 }
 
 @test "github actions popup: rerun without gh reports a message and does nothing" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     export FAKE_ACTION="rerun failed jobs"
     popup_run 'has_cmd() { [[ "$1" != gh ]] && command -v "$1" >/dev/null; }
         main && echo "rc=0" || echo "rc=$?"'
@@ -812,7 +820,7 @@ popup_run() {
 }
 
 @test "github actions popup: cancelling the action prompt does nothing" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     export FAKE_ACTION=""
     popup_run 'main
         echo "gh=[$(cat "$GH_LOG")] open=[$(cat "$OPEN_LOG")] muted=[$(cache_get github_actions_muted_ids 2592000)] rows=$(wc -l <"$FZF_STDIN" | tr -d " ")"'
@@ -820,7 +828,7 @@ popup_run() {
 }
 
 @test "github actions popup: mute records the run id and keeps other ids" {
-    popup_runs "[$(run_json 42)]"
+    popup_runs "[$(run_record 42)]"
     popup_cache github_actions_muted_ids "7"
     export FAKE_ACTION="mute this run"
     popup_run 'main

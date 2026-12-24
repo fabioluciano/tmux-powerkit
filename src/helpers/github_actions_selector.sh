@@ -24,10 +24,10 @@ helper_get_actions() {
     echo "browse - Browse failing workflow runs (default)"
 }
 
-# Same cache keys as src/plugins/github.sh.
+# Mirrors the cache keys and state TTL in src/plugins/github.sh.
 RUNS_KEY="github_actions_runs"
 MUTED_KEY="github_actions_muted_ids"
-STATE_TTL=2592000
+STATE_TTL=$((30 * 86400))
 
 # =============================================================================
 # Data
@@ -36,7 +36,7 @@ STATE_TTL=2592000
 # Active failures minus muted runs, one per line:
 # id <TAB> repo <TAB> workflow <TAB> branch <TAB> age
 # Control characters in user-controlled fields become spaces, so a row never
-# breaks the tab layout. Returns 1 when there is nothing to list.
+# breaks the tab layout.
 _actions_rows() {
     local runs muted
     runs=$(cache_get "$RUNS_KEY" "$STATE_TTL") || return 1

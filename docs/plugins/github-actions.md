@@ -25,6 +25,9 @@ The token is the first of these that is set:
 3. `GH_TOKEN`
 4. `gh auth token`
 
+Reading workflow runs needs Actions read access on the token: `repo` for a classic token, or `actions: read` for a fine-grained token on a private repository.
+Rerunning jobs from the popup uses the `gh` CLI login, not this token, so that login needs write access.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -33,7 +36,7 @@ The token is the first of these that is set:
 | `@powerkit_plugin_github_actions_branches` | `@default` | Branches to watch. |
 | `@powerkit_plugin_github_actions_events` | `push,release,workflow_dispatch,repository_dispatch` | Workflow run events to watch. |
 | `@powerkit_plugin_github_actions_notification` | `tmux` | `none`, `tmux`, `system` or `both`. |
-| `@powerkit_plugin_github_keybinding_actions` | `M-g` | Key that opens the failure list. An empty value unbinds it. |
+| `@powerkit_plugin_github_keybinding_actions` | `M-g` | Key that opens the failure list. An empty value skips the binding. |
 | `@powerkit_plugin_github_popup_width` | `60%` | Popup width. |
 | `@powerkit_plugin_github_popup_height` | `80%` | Popup height. |
 | `@powerkit_plugin_github_icon_actions` | alert-circle icon | Icon shown before the failure count. |
@@ -50,10 +53,12 @@ If no valid name remains, the plugin watches no branch and reports a degraded st
 ### Events
 
 The default list leaves out pull request, `dynamic` and `schedule` runs. Add them to the list to watch them.
+An events list with no valid name leaves the plugin degraded, like an invalid branch scope.
 
 ## What counts as a failure
 
 For each workflow the plugin takes the most recent completed run on a watched branch, for a watched event, that ended in `success`, `failure` or `timed_out`.
+Branches are not tracked separately: with `main,beta` in scope, a newer success on `beta` resolves a failure on `main`.
 
 - If that run is a `failure` or a `timed_out`, the workflow is an active failure.
 - If it is a `success`, the workflow is resolved.
@@ -78,6 +83,7 @@ A notification is sent once for each new failing run id. A muted run is never no
 
 An unknown value falls back to `tmux`. A missing notifier command is ignored.
 Notified run ids are stored in the PowerKit cache. An id is removed when a later run resolves the failure.
+A rerun that fails again keeps the same run id, so it does not notify a second time.
 
 ## Popup
 
@@ -86,12 +92,12 @@ It needs `fzf` and `jq`, and shows a message when either is missing.
 
 Select a run, then select an action:
 
-- `open` opens the run page with `gh run view --web`. If `gh` is missing or fails, the run URL is opened with the system browser.
+- `open` opens the run page with `gh run view --web`. If `gh` is missing or fails, the run URL is opened with the system browser, and only when it is an `https://` URL.
 - `rerun failed jobs` runs `gh run rerun <id> --repo <repo> --failed`. It needs `gh` and runs only when you select it.
 - `mute this run` hides the run from the list and from the count until a later run resolves it.
 
 Cancelling the action prompt does nothing.
-The status segment applies a mute at its next collection, which takes at most `cache_ttl` seconds.
+The status segment applies a mute at its next collection, usually within `cache_ttl` plus the tmux status interval.
 
 ## API requests
 
