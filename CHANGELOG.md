@@ -2,6 +2,12 @@
 
 All notable changes to tmux-powerkit will be documented in this file.
 
+## [7.9.0](https://github.com/fabioluciano/tmux-powerkit/compare/v7.8.0...v7.9.0) (2026-12-24)
+
+### Features
+
+* **github:** alert on important GitHub Actions failures ([#279](https://github.com/fabioluciano/tmux-powerkit/issues/279)) ([f373ef5](https://github.com/fabioluciano/tmux-powerkit/commit/f373ef564724638d2edba7ffde0dff9bda488495))
+
 ## [7.8.0](https://github.com/fabioluciano/tmux-powerkit/compare/v7.7.3...v7.8.0) (2026-12-24)
 
 ### Features
