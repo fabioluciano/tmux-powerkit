@@ -235,6 +235,8 @@ Supercharge your development workflow:
 | `docker`      | Docker or Podman containers | Running, stopped, and unhealthy container counts |
 | `aiquotas`    | AI provider quotas          | Usage, balances, and rate limits per provider    |
 
+The `github` plugin also reports [GitHub Actions failure alerts](docs/plugins/github-actions.md).
+
 ### ⏰ Productivity (6 plugins)
 
 Boost your productivity:
