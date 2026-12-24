@@ -221,7 +221,7 @@ Supercharge your development workflow:
 | Plugin        | Description                 | Features                                         |
 | ------------- | --------------------------- | ------------------------------------------------ |
 | `git`         | Git branch + status         | Modified files, branch info, repo state          |
-| `github`      | GitHub notifications        | PRs, issues, notifications (gh CLI)              |
+| `github`      | GitHub notifications        | PRs, issues, notifications (gh CLI), [Actions failure alerts](docs/plugins/github-actions.md) |
 | `gitlab`      | GitLab merge requests       | MRs, todos (glab CLI)                            |
 | `bitbucket`   | Bitbucket pull requests     | PR count via API                                 |
 | `jira`        | Jira assigned issues        | Issue count via API                              |

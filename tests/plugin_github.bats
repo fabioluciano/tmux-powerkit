@@ -674,3 +674,166 @@ actions_run() {
         echo "muted=$(cache_get github_actions_muted_ids 86400)"'
     assert_output "muted=1"
 }
+
+# =============================================================================
+# Actions: popup helper and keybinding (Task 3)
+# =============================================================================
+
+# popup_cache KEY CONTENT: writes a file into the PowerKit cache directory.
+popup_cache() {
+    mkdir -p "$XDG_CACHE_HOME/tmux-powerkit/data"
+    printf '%s' "$2" >"$XDG_CACHE_HOME/tmux-powerkit/data/$1"
+}
+
+# run_json ID: one Shape A run for o/r, workflow CI, branch main, URL by id.
+run_json() {
+    printf '{id: %s, repo: "o/r", workflow: "CI", workflow_id: 10, branch: "main", event: "push", conclusion: "failure", url: "https://github.com/o/r/actions/runs/%s", updated_at: $ts, created_at: $ts}' "$1" "$1"
+}
+
+# popup_runs '<jq array expression>': writes the runs cache; $ts is 2h ago, $tmp the test dir.
+popup_runs() {
+    local ts
+    ts=$(jq -rn 'now - 7200 | todateiso8601')
+    popup_cache github_actions_runs "$(jq -cn --arg ts "$ts" --arg tmp "$BATS_TEST_TMPDIR" "$1")"
+}
+
+# popup_run '<script>': sources the popup helper (metadata only), stubs
+# fzf/gh/open/toast as shell functions, then runs the script. No single quotes in the script.
+popup_run() {
+    export GH_LOG="$BATS_TEST_TMPDIR/gh.log" OPEN_LOG="$BATS_TEST_TMPDIR/open.log" FZF_STDIN="$BATS_TEST_TMPDIR/fzf.stdin"
+    : >"$GH_LOG"
+    : >"$OPEN_LOG"
+    : >"$FZF_STDIN"
+    run bash -c '
+        source "$POWERKIT_ROOT/src/core/bootstrap.sh"
+        source "$POWERKIT_ROOT/src/helpers/github_actions_selector.sh" --metadata >/dev/null
+        toast() { :; }
+        gh() { printf "%s\n" "$*" >>"$GH_LOG"; return "${GH_RC:-0}"; }
+        open() { printf "%s\n" "$*" >>"$OPEN_LOG"; }
+        fzf() {
+            local a
+            for a in "$@"; do
+                if [[ "$a" == "Action >" ]]; then
+                    [[ -n "${FAKE_ACTION:-}" ]] && printf "%s\n" "$FAKE_ACTION"
+                    return 0
+                fi
+            done
+            cat >"$FZF_STDIN"
+            sed -n "${FAKE_LINE:-1}p" "$FZF_STDIN"
+        }
+        '"$1"
+}
+
+@test "github actions popup: metadata declares a popup helper" {
+    run bash "$POWERKIT_ROOT/src/helpers/github_actions_selector.sh" --metadata
+    assert_success
+    assert_output --partial "id=github_actions_selector"
+    assert_output --partial "type=popup"
+}
+
+@test "github actions popup: keybinding defaults to M-g with the configured popup size" {
+    run bash -c '
+        source "$1/src/core/bootstrap.sh"
+        source "$1/src/plugins/github.sh"
+        _set_plugin_context github
+        plugin_declare_options
+        pk_bind_popup() { local IFS="|"; echo "$*"; }
+        echo "bind=$(plugin_setup_keybindings)"
+        _PLUGIN_OPTIONS_CACHE["github:keybinding_actions"]=""
+        echo "unbound=[$(plugin_setup_keybindings)]"
+    ' _ "$POWERKIT_ROOT"
+    assert_success
+    assert_output --partial "bind=M-g|bash '"
+    assert_output --partial "src/helpers/github_actions_selector.sh'|60%|80%|github:actions"
+    assert_output --partial "unbound=[]"
+}
+
+@test "github actions popup: missing fzf shows a message and opens no selector" {
+    popup_runs "[$(run_json 42)]"
+    popup_run 'has_cmd() { [[ "$1" != fzf ]] && command -v "$1" >/dev/null; }
+        main && echo "rc=0" || echo "rc=$?"'
+    assert_output --partial "fzf is required"
+    assert_output --partial "rc=1"
+    [[ ! -s "$FZF_STDIN" ]]
+}
+
+@test "github actions popup: empty state shows a message and opens no selector" {
+    popup_run 'main && echo "rc=0" || echo "rc=$?"'
+    assert_output --partial "No failing"
+    assert_output --partial "rc=0"
+    [[ ! -s "$FZF_STDIN" ]]
+}
+
+@test "github actions popup: lists repo, workflow, branch and age with the run id hidden" {
+    popup_runs "[$(run_json 42)]"
+    popup_run 'main >/dev/null
+        echo "cols=$(cut -f2- "$FZF_STDIN" | tr "\t" "|")"
+        echo "id=$(cut -f1 "$FZF_STDIN")"'
+    assert_line "cols=o/r|CI|main|2h"
+    assert_line "id=42"
+}
+
+@test "github actions popup: muted runs are not listed" {
+    popup_runs "[$(run_json 42),$(run_json 43)]"
+    popup_cache github_actions_muted_ids "43"
+    popup_run 'main >/dev/null; echo "ids=$(cut -f1 "$FZF_STDIN" | paste -sd, -)"'
+    assert_output "ids=42"
+}
+
+@test "github actions popup: open calls gh with argument boundaries" {
+    popup_runs "[$(run_json 42)]"
+    export FAKE_ACTION=open
+    popup_run 'main; echo "gh=$(cat "$GH_LOG")"'
+    assert_line "gh=run view 42 --repo o/r --web"
+    [[ ! -s "$OPEN_LOG" ]]
+}
+
+@test "github actions popup: open falls back to the OS browser when gh fails" {
+    popup_runs "[$(run_json 42)]"
+    export FAKE_ACTION=open GH_RC=1
+    popup_run 'main; echo "open=$(cat "$OPEN_LOG")"'
+    assert_line "open=https://github.com/o/r/actions/runs/42"
+}
+
+@test "github actions popup: rerun failed jobs runs gh rerun only when selected" {
+    popup_runs "[$(run_json 42)]"
+    export FAKE_ACTION="rerun failed jobs"
+    popup_run 'main; echo "gh=$(cat "$GH_LOG")"'
+    assert_line "gh=run rerun 42 --repo o/r --failed"
+}
+
+@test "github actions popup: rerun without gh reports a message and does nothing" {
+    popup_runs "[$(run_json 42)]"
+    export FAKE_ACTION="rerun failed jobs"
+    popup_run 'has_cmd() { [[ "$1" != gh ]] && command -v "$1" >/dev/null; }
+        main && echo "rc=0" || echo "rc=$?"'
+    assert_output --partial "gh is required"
+    assert_output --partial "rc=1"
+}
+
+@test "github actions popup: cancelling the action prompt does nothing" {
+    popup_runs "[$(run_json 42)]"
+    export FAKE_ACTION=""
+    popup_run 'main
+        echo "gh=[$(cat "$GH_LOG")] open=[$(cat "$OPEN_LOG")] muted=[$(cache_get github_actions_muted_ids 2592000)] rows=$(wc -l <"$FZF_STDIN" | tr -d " ")"'
+    assert_line "gh=[] open=[] muted=[] rows=1"
+}
+
+@test "github actions popup: mute records the run id and keeps other ids" {
+    popup_runs "[$(run_json 42)]"
+    popup_cache github_actions_muted_ids "7"
+    export FAKE_ACTION="mute this run"
+    popup_run 'main
+        echo "muted=[$(cache_get github_actions_muted_ids 2592000 | paste -sd, -)] gh=[$(cat "$GH_LOG")]"'
+    assert_line "muted=[7,42] gh=[]"
+}
+
+@test "github actions popup: untrusted run fields cannot run commands or open non-https urls" {
+    popup_runs '[{id: 42, repo: "o/r", workflow: "CI $(touch " + $tmp + "/pwn)", workflow_id: 10, branch: "; touch " + $tmp + "/pwn", event: "push", conclusion: "failure", url: "file:///etc/passwd", updated_at: $ts, created_at: $ts}, {id: "abc", repo: "o/r", workflow: "bad", workflow_id: 11, branch: "main", event: "push", conclusion: "failure", url: "https://x/1", updated_at: $ts, created_at: $ts}]'
+    export FAKE_ACTION=open GH_RC=1
+    popup_run 'main && echo "rc=0" || echo "rc=$?"
+        echo "open=[$(cat "$OPEN_LOG")] rows=$(wc -l <"$FZF_STDIN" | tr -d " ")"'
+    [[ ! -e "$BATS_TEST_TMPDIR/pwn" ]]
+    assert_output --partial "no browser URL"
+    assert_line "open=[] rows=1"
+}

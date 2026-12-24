@@ -760,3 +760,17 @@ plugin_render() {
     [[ "$total" -eq 0 && "$actions" -eq 0 ]] && return 0
     _format_repo_status "$issues" "$prs" "$actions"
 }
+
+# =============================================================================
+# Keybindings
+# =============================================================================
+
+plugin_setup_keybindings() {
+    local actions_key width height helper_script
+    actions_key=$(get_option "keybinding_actions")
+    width=$(get_option "popup_width")
+    height=$(get_option "popup_height")
+    helper_script="${POWERKIT_ROOT}/src/helpers/github_actions_selector.sh"
+
+    [[ -n "$actions_key" ]] && pk_bind_popup "$actions_key" "bash '$helper_script'" "$width" "$height" "github:actions"
+}
