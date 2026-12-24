@@ -221,7 +221,7 @@ Supercharge your development workflow:
 | Plugin        | Description                 | Features                                         |
 | ------------- | --------------------------- | ------------------------------------------------ |
 | `git`         | Git branch + status         | Modified files, branch info, repo state          |
-| `github`      | GitHub notifications        | PRs, issues, notifications (gh CLI), [Actions failure alerts](docs/plugins/github-actions.md) |
+| `github`      | GitHub notifications        | PRs, issues, notifications (gh CLI)              |
 | `gitlab`      | GitLab merge requests       | MRs, todos (glab CLI)                            |
 | `bitbucket`   | Bitbucket pull requests     | PR count via API                                 |
 | `jira`        | Jira assigned issues        | Issue count via API                              |
@@ -234,6 +234,8 @@ Supercharge your development workflow:
 | `packages`    | Pending system updates      | brew, apt, yum, pacman support                   |
 | `docker`      | Docker or Podman containers | Running, stopped, and unhealthy container counts |
 | `aiquotas`    | AI provider quotas          | Usage, balances, and rate limits per provider    |
+
+The `github` plugin also reports [GitHub Actions failure alerts](docs/plugins/github-actions.md).
 
 ### ⏰ Productivity (6 plugins)
 
