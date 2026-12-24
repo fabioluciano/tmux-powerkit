@@ -7,6 +7,8 @@ load './helpers/test_helper.bash'
 
 setup() {
     setup_test_root
+    # Keep the developer's tmux options (and live GitHub calls) out of the tests.
+    unset TMUX
 }
 
 # =============================================================================
@@ -311,9 +313,21 @@ setup() {
 
 # Stubs the API boundary. A request for .../repos/o/r/actions/runs?x reads
 # $F/repos_o_r_actions_runs.json; a missing file is a transport error.
+# Also puts logging tmux/osascript/notify-send mocks first on PATH ($LOG gets one
+# `tool|arg|arg` line per call) and leaves tmux, so no test can reach a real one.
 setup_actions_api() {
-    export F="$BATS_TEST_TMPDIR/api" STUBS="$BATS_TEST_TMPDIR/stubs.sh"
-    mkdir -p "$F"
+    export F="$BATS_TEST_TMPDIR/api" STUBS="$BATS_TEST_TMPDIR/stubs.sh" LOG="$BATS_TEST_TMPDIR/notify.log"
+    mkdir -p "$F" "$BATS_TEST_TMPDIR/bin"
+    : >"$LOG"
+    cat >"$BATS_TEST_TMPDIR/bin/tmux" <<'EOF'
+#!/usr/bin/env bash
+{ printf '%s' "${0##*/}"; printf '|%s' "$@"; echo; } >>"$LOG"
+EOF
+    chmod +x "$BATS_TEST_TMPDIR/bin/tmux"
+    cp "$BATS_TEST_TMPDIR/bin/tmux" "$BATS_TEST_TMPDIR/bin/osascript"
+    cp "$BATS_TEST_TMPDIR/bin/tmux" "$BATS_TEST_TMPDIR/bin/notify-send"
+    export PATH="$BATS_TEST_TMPDIR/bin:$PATH"
+    unset TMUX
     cat >"$STUBS" <<'EOF'
 _is_authenticated() { return 0; }
 _has_repos_configured() { return 0; }
@@ -324,6 +338,7 @@ _make_github_api_call() {
     [[ -f "$F/$p.json" ]] && cat "$F/$p.json"
 }
 setopt() { _PLUGIN_OPTIONS_CACHE["github:$1"]="$2"; }
+is_macos() { return 0; }
 ids() { plugin_data_get actions_runs_json | jq -r 'map(.id) | sort | join(",")'; }
 EOF
 }
@@ -407,12 +422,14 @@ actions_run() {
     assert_output "rc=0 ids=1"
 }
 
-@test "github actions: a later success on another branch does not resolve a failure" {
+@test "github actions: only a run inside the branch scope can resolve a workflow" {
     setup_actions_api
     api_repo o/r main
-    api_runs o/r "1:10:main:push:failure:01" "2:10:beta:push:success:02"
-    actions_run 'setopt repos o/r; setopt actions_branches "@default,beta"; _get_github_actions_info; echo "ids=$(ids)"'
-    assert_output "ids=1"
+    api_runs o/r "1:10:main:push:failure:01" "2:10:feature:push:success:02"
+    actions_run 'setopt repos o/r; _get_github_actions_info; echo "unmonitored=$(ids)"
+        setopt actions_branches "@default,feature"; _get_github_actions_info; echo "monitored=$(ids)"'
+    assert_line "unmonitored=1"
+    assert_line "monitored="
 }
 
 @test "github actions: invalid branch config degrades instead of widening scope" {
@@ -500,4 +517,160 @@ actions_run() {
         plugin_collect
         echo "rc=$? issues=$(plugin_data_get issues) err=$(plugin_data_get actions_error)"'
     assert_output "rc=0 issues=3 err=1"
+}
+
+# =============================================================================
+# Actions: health, rendering, deduplication, notifications (Task 2)
+# =============================================================================
+
+@test "github actions: an active failure makes health error even with zero issues and PRs" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_info() { echo "0 0 0 success"; }; plugin_collect
+        echo "state=$(plugin_get_state) health=$(plugin_get_health) ctx=$(plugin_get_context) total=$(plugin_data_get total)"'
+    assert_output "state=active health=error ctx=actions_failing total=0"
+}
+
+@test "github actions: without a failure the issue/PR threshold health is unchanged" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01" "2:10:main:push:success:02"
+    actions_run 'setopt repos o/r; _get_github_info() { echo "12 0 0 success"; }; plugin_collect
+        echo "state=$(plugin_get_state) health=$(plugin_get_health) ctx=$(plugin_get_context)"'
+    assert_output "state=active health=warning ctx=issues_only"
+}
+
+@test "github actions: render shows the failure count first, compact and without tmux formatting" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_info() { echo "3 1 0 success"; }; plugin_collect
+        setopt format simple; echo "simple=$(plugin_render)"
+        setopt format detailed; setopt icon_actions A; setopt icon_issue I; setopt icon_pr P; echo "detailed=$(plugin_render)"
+        _get_github_info() { echo "0 0 0 success"; }; plugin_collect
+        echo "only=$(plugin_render)"'
+    assert_line "simple=1a | 3i | 1p"
+    assert_line "detailed=A 1 | I 3 | P 1"
+    assert_line "only=A 1"
+    refute_output --partial '#['
+}
+
+@test "github actions: an Actions API error degrades state without raising health" {
+    setup_actions_api
+    actions_run 'setopt repos o/r; _get_github_info() { echo "0 0 0 success"; }; plugin_collect
+        echo "state=$(plugin_get_state) health=$(plugin_get_health)"'
+    assert_output "state=degraded health=ok"
+}
+
+@test "github actions: a muted run is neither counted nor notified" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; cache_set github_actions_muted_ids "1"
+        _get_github_info() { echo "0 0 0 success"; }; plugin_collect
+        echo "n=$(plugin_data_get actions_failures) state=$(plugin_get_state) health=$(plugin_get_health) muted=$(cache_get github_actions_muted_ids 86400)"'
+    assert_output "n=0 state=inactive health=ok muted=1"
+    [[ ! -s "$LOG" ]]
+}
+
+@test "github actions: repeated collection notifies a run_id once" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_actions_info; _get_github_actions_info; _get_github_actions_info'
+    assert_success
+    run cat "$LOG"
+    assert_output "tmux|display-message|--|GitHub Actions failed: o/r / wf10 (main)"
+}
+
+@test "github actions: a later success prunes the run_id and a new failure notifies again" {
+    setup_actions_api
+    api_repo o/r main
+    notified() { cat "$XDG_CACHE_HOME/tmux-powerkit/data/github_actions_notified_ids" 2>/dev/null || true; }
+
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; _get_github_actions_info'
+    run notified
+    assert_output "1"
+
+    api_runs o/r "1:10:main:push:failure:01" "2:10:main:push:success:02"
+    actions_run 'setopt repos o/r; _get_github_actions_info'
+    run notified
+    assert_output ""
+
+    api_runs o/r "1:10:main:push:failure:01" "2:10:main:push:success:02" "3:10:main:push:failure:03"
+    actions_run 'setopt repos o/r; _get_github_actions_info'
+    run notified
+    assert_output "3"
+
+    run grep -c '^tmux|' "$LOG"
+    assert_output "2"
+}
+
+@test "github actions: notification channels dispatch only what is configured" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r
+        try() { : >"$LOG"; cache_clear github_actions_notified_ids; setopt actions_notification "$1"; _get_github_actions_info
+                echo "$1=$(cut -d"|" -f1 "$LOG" | sort | paste -sd, -)"; }
+        try none; try tmux; try system; try both; try bogus
+        is_macos() { return 1; }
+        is_linux() { return 0; }
+        try system'
+    assert_line "none="
+    assert_line "tmux=tmux"
+    assert_line "system=osascript"
+    assert_line "both=osascript,tmux"
+    assert_line "bogus=tmux"
+    assert_line "system=notify-send"
+}
+
+@test "github actions: run metadata reaches notifiers only as arguments" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    local evil="\$(touch $BATS_TEST_TMPDIR/pwn1) #(touch $BATS_TEST_TMPDIR/pwn2) \`touch $BATS_TEST_TMPDIR/pwn3\` \"q\""
+    jq --arg n "$evil" '.workflow_runs[0].name = $n' "$F/repos_o_r_actions_runs.json" >"$F/new.json"
+    mv "$F/new.json" "$F/repos_o_r_actions_runs.json"
+    actions_run 'setopt repos o/r; setopt actions_notification both; _get_github_actions_info'
+    assert_success
+    [[ ! -e "$BATS_TEST_TMPDIR/pwn1" && ! -e "$BATS_TEST_TMPDIR/pwn2" && ! -e "$BATS_TEST_TMPDIR/pwn3" ]]
+    run cat "$LOG"
+    # tmux expands #(...) in messages, so # is doubled; the osascript script text stays constant.
+    assert_output --partial "tmux|display-message|--|GitHub Actions failed: o/r / \$(touch $BATS_TEST_TMPDIR/pwn1) ##(touch $BATS_TEST_TMPDIR/pwn2)"
+    assert_output --partial "osascript|-e|on run argv|-e|display notification (item 1 of argv) with title (item 2 of argv)|-e|end run|GitHub Actions failed: o/r / \$(touch $BATS_TEST_TMPDIR/pwn1) #(touch $BATS_TEST_TMPDIR/pwn2)"
+}
+
+@test "github actions: missing notifier commands do not break collection" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; setopt actions_notification both
+        has_cmd() { case "$1" in tmux | osascript | notify-send) return 1 ;; *) command -v "$1" >/dev/null ;; esac; }
+        _get_github_info() { echo "0 0 0 success"; }
+        plugin_collect
+        echo "rc=$? health=$(plugin_get_health) notified=$(cache_get github_actions_notified_ids 86400)"'
+    assert_output "rc=0 health=error notified=1"
+    [[ ! -s "$LOG" ]]
+}
+
+@test "github actions: total API failure leaves notified and muted state untouched" {
+    setup_actions_api
+    actions_run 'setopt repos o/r; cache_set github_actions_notified_ids "1"; cache_set github_actions_muted_ids "2"
+        _get_github_actions_info
+        echo "rc=$? notified=$(cache_get github_actions_notified_ids 86400) muted=$(cache_get github_actions_muted_ids 86400)"'
+    assert_output "rc=1 notified=1 muted=2"
+    [[ ! -s "$LOG" ]]
+}
+
+@test "github actions: muted ids of resolved runs are pruned" {
+    setup_actions_api
+    api_repo o/r main
+    api_runs o/r "1:10:main:push:failure:01"
+    actions_run 'setopt repos o/r; cache_set github_actions_muted_ids "$(printf "1\n7")"
+        _get_github_actions_info
+        echo "muted=$(cache_get github_actions_muted_ids 86400)"'
+    assert_output "muted=1"
 }

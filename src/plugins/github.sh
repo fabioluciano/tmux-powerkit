@@ -232,13 +232,15 @@ plugin_get_state() {
         return
     fi
 
-    local total api_error
+    local total api_error actions_error failures
     total=$(plugin_data_get "total")
     api_error=$(plugin_data_get "api_error")
+    actions_error=$(plugin_data_get "actions_error")
+    failures=$(plugin_data_get "actions_failures")
 
-    if [[ "$api_error" == "1" ]]; then
+    if [[ "$api_error" == "1" || "$actions_error" == "1" ]]; then
         printf 'degraded'
-    elif [[ "${total:-0}" -gt 0 ]]; then
+    elif [[ "${failures:-0}" -gt 0 || "${total:-0}" -gt 0 ]]; then
         printf 'active'
     else
         printf 'inactive'
@@ -254,8 +256,10 @@ plugin_get_health() {
     local api_error
     api_error=$(plugin_data_get "api_error")
     [[ "$api_error" == "1" ]] && {
-        printf 'error'
-        return
+        printf 'error'; return
+    }
+    [[ "$(plugin_data_get "actions_failures")" -gt 0 ]] && {
+        printf 'error'; return
     }
 
     local issues prs
@@ -263,6 +267,9 @@ plugin_get_health() {
     prs=$(plugin_data_get "prs")
 
     local warning_threshold_issues warning_threshold_prs
+    [[ "$(plugin_data_get "actions_failures")" -gt 0 ]] && {
+        printf 'error'; return
+    }
     warning_threshold_issues=$(get_option "warning_threshold_issues")
     warning_threshold_prs=$(get_option "warning_threshold_prs")
 
@@ -283,6 +290,11 @@ plugin_get_context() {
     [[ "$api_error" == "1" ]] && {
         printf 'api_error'
         return
+    }
+
+    printf -v failures '%s' "$(plugin_data_get "actions_failures")"
+    [[ "${failures:-0}" -gt 0 ]] && {
+        printf 'actions_failing'; return
     }
 
     printf -v total '%s' "$(plugin_data_get "total")"
@@ -416,33 +428,24 @@ _fetch_via_gh_cli() {
 # =============================================================================
 
 _format_repo_status() {
-    local issues="$1"
-    local prs="$2"
-
+    local issues="$1" prs="$2" actions="${3:-0}"
     printf -v show_issues '%s' "$(get_option "show_issues")"
     printf -v show_prs '%s' "$(get_option "show_prs")"
     printf -v format '%s' "$(get_option "format")"
     printf -v separator '%s' "$(get_option "separator")"
+    printf -v icon_actions '%s' "$(get_option "icon_actions")"
     printf -v icon_issue '%s' "$(get_option "icon_issue")"
     printf -v icon_pr '%s' "$(get_option "icon_pr")"
     local parts=()
-
+    if [[ "$actions" -gt 0 ]]; then
+        [[ "$format" == "detailed" ]] && parts+=("${icon_actions} ${actions}") || parts+=("${actions}a")
+    fi
     if [[ "$show_issues" == "true" && "$issues" -gt 0 ]]; then
-        if [[ "$format" == "detailed" ]]; then
-            parts+=("${icon_issue} ${issues}")
-        else
-            parts+=("${issues}i")
-        fi
+        [[ "$format" == "detailed" ]] && parts+=("${icon_issue} ${issues}") || parts+=("${issues}i")
     fi
-
     if [[ "$show_prs" == "true" && "$prs" -gt 0 ]]; then
-        if [[ "$format" == "detailed" ]]; then
-            parts+=("${icon_pr} ${prs}")
-        else
-            parts+=("${prs}p")
-        fi
+        [[ "$format" == "detailed" ]] && parts+=("${icon_pr} ${prs}") || parts+=("${prs}p")
     fi
-
     [[ ${#parts[@]} -gt 0 ]] && join_with_separator "$separator" "${parts[@]}"
 }
 
@@ -548,16 +551,81 @@ _fetch_actions_failures() {
         jq -ce --argjson branches "$branches_json" --argjson events "$4" '
             map(select((.event | IN($events[])) and (.branch | IN($branches[]))
                        and (.conclusion | IN("success", "failure", "timed_out"))))
-            | group_by([.workflow_id, .branch])
+            | group_by(.workflow_id)
             | map(max_by(.created_at))
             | map(select(.conclusion != "success"))
         '
 }
 
-# Publish Actions data for rendering. Usage: _set_actions_data OUTCOME RUNS_JSON ERROR(0|1)
+# ID caches are newline-delimited numeric GitHub run IDs.
+_actions_load_ids() {
+    local -n load_ref="$1"
+    local key="$2" id raw
+    raw=$(cache_get "$key" "$GITHUB_ACTIONS_STATE_TTL") || raw=""
+    while IFS= read -r id; do [[ "$id" =~ ^[0-9]+$ ]] && load_ref["$id"]=1; done <<<"$raw"
+}
+
+_actions_save_ids() {
+    local -n save_ref="$1"
+    local key="$2" id joined=""
+    for id in "${!save_ref[@]}"; do joined+="${joined:+$'\n'}$id"; done
+    [[ -n "$joined" ]] && cache_set "$key" "$joined" || cache_clear "$key"
+}
+
+_actions_notify() {
+    local mode="$1" message="$2" tmux_message="$2"
+    case "$mode" in
+    tmux | both)
+        if has_cmd tmux; then
+            # tmux expands #(...) in display-message, so # is doubled for this channel only.
+            tmux_message="${message//\#/##}"
+            run_with_timeout 5 tmux display-message -- "$tmux_message" >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+    case "$mode" in
+    system | both)
+        if is_macos && has_cmd osascript; then
+            run_with_timeout 5 osascript -e 'on run argv' -e 'display notification (item 1 of argv) with title (item 2 of argv)' -e 'end run' "$message" "GitHub Actions" >/dev/null 2>&1 || true
+        elif is_linux && has_cmd notify-send; then
+            run_with_timeout 5 notify-send -- "GitHub Actions" "$message" >/dev/null 2>&1 || true
+        fi
+        ;;
+    esac
+}
+
+_actions_process_alerts() {
+    local runs="$1" mode="$2" id repo workflow branch message
+    local -A active=() notified=() muted=()
+    _actions_load_ids active "$GITHUB_ACTIONS_NOTIFIED_KEY"
+    _actions_load_ids muted "$GITHUB_ACTIONS_MUTED_KEY"
+    while IFS=$'\034' read -r id repo workflow branch; do
+        [[ "$id" =~ ^[0-9]+$ ]] || continue
+        [[ -n "${muted[$id]+x}" ]] && continue
+        notified["$id"]=1
+        [[ -n "${active[$id]+x}" ]] && continue
+        _actions_notify "$mode" "GitHub Actions failed: $repo / $workflow ($branch)"
+    done < <(jq -r '.[] | [.id, .repo, .workflow, .branch] | map(if type == "string" then gsub("[[:cntrl:]]"; " ") else tostring end) | join("\u001c")' <<<"$runs")
+
+    local -A next_notified=() next_muted=()
+    while IFS= read -r id; do
+        [[ -n "$id" && -n "${notified[$id]+x}" ]] && next_notified["$id"]=1
+        [[ -n "$id" && -n "${muted[$id]+x}" ]] && next_muted["$id"]=1
+    done < <(jq -r '.[].id | tostring' <<<"$runs")
+    _actions_save_ids next_notified "$GITHUB_ACTIONS_NOTIFIED_KEY"
+    _actions_save_ids next_muted "$GITHUB_ACTIONS_MUTED_KEY"
+}
+
+_actions_unmuted_count() {
+    local runs="$1" id count=0
+    local -A muted=()
+    _actions_load_ids muted "$GITHUB_ACTIONS_MUTED_KEY"
+    while IFS= read -r id; do [[ -n "$id" && -z "${muted[$id]+x}" ]] && ((++count)); done < <(jq -r '.[].id | tostring' <<<"$runs")
+    printf '%s' "$count"
+}
 _set_actions_data() {
     local count=0
-    [[ "$2" != "[]" ]] && count=$(jq 'length' <<<"$2")
+    [[ "$2" != "[]" ]] && count=$(_actions_unmuted_count "$2")
     plugin_data_set "actions_outcome" "$1"
     plugin_data_set "actions_runs_json" "$2"
     plugin_data_set "actions_failures" "$count"
@@ -627,6 +695,7 @@ _get_github_actions_info() {
     fi
 
     cache_set "$GITHUB_ACTIONS_RUNS_KEY" "$merged"
+    _actions_process_alerts "$merged" "$(_normalize_notification_mode "$(get_option "actions_notification")")"
     _set_actions_data "$outcome" "$merged" "$err"
 }
 
@@ -659,7 +728,7 @@ plugin_collect() {
     plugin_data_set "api_error" "$api_error"
     plugin_data_set "api_outcome" "$outcome"
 
-    # Actions has its own outcome (actions_error); its failure never discards issue/PR data.
+    # Actions API errors never discard successfully collected issue/PR counts.
     _get_github_actions_info
 
     # If every requested counter failed, refuse to overwrite the prior
@@ -679,16 +748,15 @@ plugin_render() {
         return 0
     fi
 
-    local issues prs total
+    local issues prs total actions
     issues=$(plugin_data_get "issues")
     prs=$(plugin_data_get "prs")
     total=$(plugin_data_get "total")
-
+    actions=$(plugin_data_get "actions_failures")
     issues="${issues:-0}"
     prs="${prs:-0}"
     total="${total:-0}"
-
-    [[ "$total" -eq 0 ]] && return 0
-
-    _format_repo_status "$issues" "$prs"
+    actions="${actions:-0}"
+    [[ "$total" -eq 0 && "$actions" -eq 0 ]] && return 0
+    _format_repo_status "$issues" "$prs" "$actions"
 }
